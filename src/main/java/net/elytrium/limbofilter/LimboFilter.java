@@ -143,6 +143,7 @@ public class LimboFilter {
   public void onProxyInitialization(ProxyInitializeEvent event) {
     Settings.IMP.setLogger(LOGGER);
     this.reload();
+    LOGGER.info("NoxFilter v{} успешно запущен.", Settings.IMP.VERSION);
 
     Metrics metrics = this.metricsFactory.make(this, 13699);
     Settings.MAIN main = Settings.IMP.MAIN;

@@ -26,7 +26,7 @@ import java.util.concurrent.ThreadLocalRandom;
 import net.elytrium.limboapi.api.protocol.packets.data.MapPalette;
 import net.elytrium.limbofilter.Settings;
 
-public class CaptchaPainter {
+public final class CaptchaPainter {
 
   private static final int BEZIER_SEGMENTS = 64;
 
