@@ -22,8 +22,7 @@ import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.proxy.protocol.packet.ClientSettingsPacket;
 import com.velocitypowered.proxy.protocol.packet.PluginMessagePacket;
 import com.velocitypowered.proxy.protocol.util.PluginMessageUtil;
-import java.util.HashMap;
-import java.util.Map;
+import java.util.Arrays;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import net.elytrium.limboapi.api.Limbo;
@@ -42,10 +41,10 @@ import net.elytrium.limbofilter.stats.Statistics;
 
 public class BotFilterSessionHandler implements LimboSessionHandler {
 
-  private static final double[] LOADED_CHUNK_SPEED_CACHE = new double[Settings.IMP.MAIN.FALLING_CHECK_TICKS];
-  private static long FALLING_CHECK_TOTAL_TIME;
+  private static final int FIRST_FRAME_ENTITY_ID = 10;
+  private static volatile double[] LOADED_CHUNK_SPEED_CACHE = buildSpeedCache(Settings.IMP.MAIN.FALLING_CHECK_TICKS);
+  private static volatile long FALLING_CHECK_TOTAL_TIME;
 
-  private final Map<Integer, Integer> frameRotation = new HashMap<>();
   private final Player proxyPlayer;
   private final ProtocolVersion version;
   private final LimboFilter plugin;
@@ -55,6 +54,7 @@ public class BotFilterSessionHandler implements LimboSessionHandler {
   private final int validZ;
   private final int validTeleportId;
 
+  private byte[] frameRotations;
   private double posX;
   private double posY;
   private double lastY;
@@ -82,7 +82,6 @@ public class BotFilterSessionHandler implements LimboSessionHandler {
     this.proxyPlayer = proxyPlayer;
     this.version = this.proxyPlayer.getProtocolVersion();
     this.plugin = plugin;
-
     this.statistics = this.plugin.getStatistics();
 
     Settings.MAIN.FALLING_COORDS fallingCoords = Settings.IMP.MAIN.FALLING_COORDS;
@@ -95,12 +94,11 @@ public class BotFilterSessionHandler implements LimboSessionHandler {
     this.posY = this.validY;
     this.posZ = this.validZ;
 
+    boolean toggled = this.plugin.checkCpsLimit(Settings.IMP.MAIN.FILTER_AUTO_TOGGLE.CHECK_STATE_TOGGLE);
     if (proxyPlayer.getRemoteAddress().getPort() == 0) {
-      this.state = plugin.checkCpsLimit(Settings.IMP.MAIN.FILTER_AUTO_TOGGLE.CHECK_STATE_TOGGLE)
-          ? Settings.IMP.MAIN.GEYSER_CHECK_STATE : Settings.IMP.MAIN.GEYSER_CHECK_STATE_NON_TOGGLED;
+      this.state = toggled ? Settings.IMP.MAIN.GEYSER_CHECK_STATE : Settings.IMP.MAIN.GEYSER_CHECK_STATE_NON_TOGGLED;
     } else {
-      this.state = plugin.checkCpsLimit(Settings.IMP.MAIN.FILTER_AUTO_TOGGLE.CHECK_STATE_TOGGLE)
-          ? Settings.IMP.MAIN.CHECK_STATE : Settings.IMP.MAIN.CHECK_STATE_NON_TOGGLED;
+      this.state = toggled ? Settings.IMP.MAIN.CHECK_STATE : Settings.IMP.MAIN.CHECK_STATE_NON_TOGGLED;
     }
   }
 
@@ -108,8 +106,8 @@ public class BotFilterSessionHandler implements LimboSessionHandler {
   public void onSpawn(Limbo server, LimboPlayer player) {
     this.server = server;
     this.player = player;
-
     this.joinTime = System.currentTimeMillis();
+
     if (this.state == CheckState.ONLY_CAPTCHA) {
       this.changeStateToCaptcha();
     } else if (this.state == CheckState.ONLY_POSITION || this.state == CheckState.CAPTCHA_ON_POSITION_FAILED) {
@@ -117,16 +115,17 @@ public class BotFilterSessionHandler implements LimboSessionHandler {
       this.sendFallingCheckTitleAndChat();
     } else if (this.state == CheckState.CAPTCHA_POSITION) {
       this.sendFallingCheckPackets();
-
       if (Settings.IMP.MAIN.FRAMED_CAPTCHA.FRAMED_CAPTCHA_ENABLED) {
         this.sendFallingCheckTitleAndChat();
       }
     }
 
     this.player.flushPackets();
-
-    this.filterMainTask = player.getScheduledExecutor().schedule(() ->
-        this.disconnect(this.plugin.getPackets().getTimesUp(), true), this.getTimeout(), TimeUnit.MILLISECONDS);
+    this.filterMainTask = player.getScheduledExecutor().schedule(
+        () -> this.disconnect(this.plugin.getPackets().getTimesUp(), true),
+        this.getTimeout(),
+        TimeUnit.MILLISECONDS
+    );
   }
 
   private void sendFallingCheckPackets() {
@@ -134,7 +133,10 @@ public class BotFilterSessionHandler implements LimboSessionHandler {
   }
 
   private void sendFallingCheckTitleAndChat() {
-    this.player.writePacket(this.plugin.getPackets().getFallingCheckTitleAndChat());
+    PreparedPacket titleAndChat = this.plugin.getPackets().getFallingCheckTitleAndChat();
+    if (titleAndChat != null) {
+      this.player.writePacket(titleAndChat);
+    }
   }
 
   @Override
@@ -157,7 +159,6 @@ public class BotFilterSessionHandler implements LimboSessionHandler {
     if (!this.startedListening && this.state != CheckState.ONLY_CAPTCHA) {
       if (this.posX == this.validX && this.posZ == this.validZ) {
         this.startedListening = true;
-
         if (this.state == CheckState.CAPTCHA_POSITION && !Settings.IMP.MAIN.FRAMED_CAPTCHA.FRAMED_CAPTCHA_ENABLED) {
           this.sendCaptcha();
         }
@@ -179,7 +180,8 @@ public class BotFilterSessionHandler implements LimboSessionHandler {
         this.fallingCheckFailed("A lot of non-valid Y attempts");
         return;
       }
-      if (this.ticks >= Settings.IMP.MAIN.FALLING_CHECK_TICKS) {
+      int maxFallingTicks = LOADED_CHUNK_SPEED_CACHE.length;
+      if (this.ticks >= maxFallingTicks) {
         if (this.state == CheckState.CAPTCHA_POSITION) {
           this.changeStateToCaptcha();
         } else {
@@ -215,22 +217,24 @@ public class BotFilterSessionHandler implements LimboSessionHandler {
   }
 
   private void logPosition() {
+    double expectedSpeed = getLoadedChunkSpeed(this.ticks);
     LimboFilter.getLogger().info(
-        "lastY=" + this.lastY + "; y=" + this.posY + "; delta=" + (this.lastY - this.posY) + "; need=" + getLoadedChunkSpeed(this.ticks)
+        "lastY=" + this.lastY + "; y=" + this.posY + "; delta=" + (this.lastY - this.posY) + "; need=" + expectedSpeed
             + "; x=" + this.posX + "; z=" + this.posZ + "; validX=" + this.validX + "; validY=" + this.validY + "; validZ=" + this.validZ
             + "; ticks=" + this.ticks + "; ignoredTicks=" + this.ignoredTicks + "; state=" + this.state
-            + "; diff=" + (this.lastY - this.posY - getLoadedChunkSpeed(this.ticks))
+            + "; diff=" + (this.lastY - this.posY - expectedSpeed)
     );
   }
 
   private boolean checkY() {
-    while (this.ticks < LOADED_CHUNK_SPEED_CACHE.length
-        && Math.abs(this.lastY - this.posY - getLoadedChunkSpeed(this.ticks)) > Settings.IMP.MAIN.MAX_VALID_POSITION_DIFFERENCE) {
+    double[] cache = LOADED_CHUNK_SPEED_CACHE;
+    while (this.ticks < cache.length
+        && Math.abs(this.lastY - this.posY - cache[this.ticks]) > Settings.IMP.MAIN.MAX_VALID_POSITION_DIFFERENCE) {
       ++this.ticks;
       ++this.ignoredTicks;
     }
 
-    return this.ticks >= LOADED_CHUNK_SPEED_CACHE.length;
+    return this.ticks >= cache.length;
   }
 
   @Override
@@ -254,7 +258,7 @@ public class BotFilterSessionHandler implements LimboSessionHandler {
       if (this.equalsCaptchaAnswer(message) || (message.startsWith("/") && this.equalsCaptchaAnswer(message.substring(1)))) {
         this.player.writePacketAndFlush(this.plugin.getPackets().getResetSlot());
         this.finishCheck();
-      } else if (--this.attempts != 0) {
+      } else if (--this.attempts > 0) {
         this.sendCaptcha();
       } else {
         this.disconnect(this.plugin.getPackets().getCaptchaFailed(), true);
@@ -263,17 +267,18 @@ public class BotFilterSessionHandler implements LimboSessionHandler {
   }
 
   private boolean equalsCaptchaAnswer(String message) {
+    if (this.captchaAnswer == null) {
+      return false;
+    }
     if (Settings.IMP.MAIN.CAPTCHA_GENERATOR.IGNORE_CASE) {
       return message.equalsIgnoreCase(this.captchaAnswer);
-    } else {
-      return message.equals(this.captchaAnswer);
     }
+    return message.equals(this.captchaAnswer);
   }
 
   @Override
   public void onGeneric(Object packet) {
-    if (packet instanceof PluginMessagePacket) {
-      PluginMessagePacket pluginMessage = (PluginMessagePacket) packet;
+    if (packet instanceof PluginMessagePacket pluginMessage) {
       if (PluginMessageUtil.isMcBrand(pluginMessage) && !this.checkedByBrand) {
         String brand = PluginMessageUtil.readBrandMessage(pluginMessage.content());
         LimboFilter.getLogger().info("{} has client brand {}", this.proxyPlayer, brand);
@@ -285,36 +290,43 @@ public class BotFilterSessionHandler implements LimboSessionHandler {
       if (Settings.IMP.MAIN.CHECK_CLIENT_SETTINGS && !this.checkedBySettings) {
         this.checkedBySettings = true;
       }
-    } else if (packet instanceof Interact) {
-      Interact interact = (Interact) packet;
-      if (interact.getType() == 0 || interact.getType() == 1) {
-        int rotation = this.frameRotation.compute(interact.getEntityId(), (k, v) -> (v != null ? v : 0) + 1);
-        EntityMetadata metadata = ItemFrame.createRotationMetadata(this.version, rotation);
-        this.player.writePacketAndFlush(new SetEntityMetadata(interact.getEntityId(), metadata));
+    } else if (packet instanceof Interact interact) {
+      if (Settings.IMP.MAIN.FRAMED_CAPTCHA.FRAMED_CAPTCHA_ENABLED && (interact.getType() == 0 || interact.getType() == 1)) {
+        int maxFrames = Settings.IMP.MAIN.FRAMED_CAPTCHA.WIDTH * Settings.IMP.MAIN.FRAMED_CAPTCHA.HEIGHT;
+        int frameIdx = interact.getEntityId() - FIRST_FRAME_ENTITY_ID;
+        if (frameIdx >= 0 && frameIdx < maxFrames) {
+          if (this.frameRotations == null) {
+            this.frameRotations = new byte[maxFrames];
+          }
+          int rotation = (this.frameRotations[frameIdx] + 1) & 3;
+          this.frameRotations[frameIdx] = (byte) rotation;
+          EntityMetadata metadata = ItemFrame.createRotationMetadata(this.version, rotation);
+          this.player.writePacketAndFlush(new SetEntityMetadata(interact.getEntityId(), metadata));
+        }
       }
     }
   }
 
   @Override
   public void onDisconnect() {
-    this.filterMainTask.cancel(true);
+    if (this.filterMainTask != null) {
+      this.filterMainTask.cancel(true);
+    }
 
     TcpListener tcpListener = this.plugin.getTcpListener();
-    if (tcpListener != null) {
+    if (tcpListener != null && this.proxyPlayer.getRemoteAddress() != null) {
       tcpListener.removeAddress(this.proxyPlayer.getRemoteAddress().getAddress());
     }
   }
 
   private void finishCheck() {
     if (System.currentTimeMillis() - this.joinTime < FALLING_CHECK_TOTAL_TIME && this.state != CheckState.ONLY_CAPTCHA) {
-      if (this.state == CheckState.CAPTCHA_POSITION && this.ticks < Settings.IMP.MAIN.FALLING_CHECK_TICKS) {
+      if (this.state == CheckState.CAPTCHA_POSITION && this.ticks < LOADED_CHUNK_SPEED_CACHE.length) {
         this.state = CheckState.ONLY_POSITION;
+      } else if (this.state == CheckState.CAPTCHA_ON_POSITION_FAILED) {
+        this.changeStateToCaptcha();
       } else {
-        if (this.state == CheckState.CAPTCHA_ON_POSITION_FAILED) {
-          this.changeStateToCaptcha();
-        } else {
-          this.disconnect(this.plugin.getPackets().getFallingCheckFailed(), true);
-        }
+        this.disconnect(this.plugin.getPackets().getFallingCheckFailed(), true);
       }
       return;
     }
@@ -348,20 +360,18 @@ public class BotFilterSessionHandler implements LimboSessionHandler {
     int l7Ping = this.player.getPing();
     int l4Ping = this.statistics.getPing(this.proxyPlayer.getRemoteAddress().getAddress());
 
-    if (Settings.IMP.MAIN.TCP_LISTENER.PROXY_DETECTOR_ENABLED && (l7Ping - l4Ping) > Settings.IMP.MAIN.TCP_LISTENER.PROXY_DETECTOR_DIFFERENCE) {
+    if (Settings.IMP.MAIN.TCP_LISTENER.PROXY_DETECTOR_ENABLED && l4Ping >= 0
+        && (l7Ping - l4Ping) > Settings.IMP.MAIN.TCP_LISTENER.PROXY_DETECTOR_DIFFERENCE) {
       this.disconnect(this.plugin.getPackets().getKickProxyCheck(), true);
-
       if (Settings.IMP.MAIN.TCP_LISTENER.DEBUG_ON_FAIL) {
         LimboFilter.getLogger().info("{} failed proxy check: L4 ping {}, L7 ping {}", this.proxyPlayer, l4Ping, l7Ping);
       }
-
       return true;
     }
 
     if (Settings.IMP.MAIN.TCP_LISTENER.DEBUG_ON_SUCCESS) {
       LimboFilter.getLogger().info("{} passed proxy check: L4 ping {}, L7 ping {}", this.proxyPlayer, l4Ping, l7Ping);
     }
-
     return false;
   }
 
@@ -384,13 +394,15 @@ public class BotFilterSessionHandler implements LimboSessionHandler {
 
   private void sendCaptcha() {
     CaptchaHolder captchaHolder = this.plugin.getNextCaptcha();
-
     if (captchaHolder == null) {
       this.player.closeWith(this.plugin.getPackets().getCaptchaNotReadyYet());
       return;
     }
 
     this.captchaAnswer = captchaHolder.getAnswer();
+    if (this.frameRotations != null) {
+      Arrays.fill(this.frameRotations, (byte) 0);
+    }
 
     PreparedPacket framedCaptchaPacket = this.plugin.getPackets().getFramedCaptchaPackets();
     if (framedCaptchaPacket != null) {
@@ -398,10 +410,7 @@ public class BotFilterSessionHandler implements LimboSessionHandler {
     }
 
     this.player.writePacket(this.plugin.getPackets().getCaptchaAttemptsPacket(this.attempts));
-    for (Object packet : captchaHolder.getMapPacket(this.version)) {
-      this.player.writePacket(packet);
-    }
-
+    captchaHolder.writePackets(this.player, this.version);
     this.player.flushPackets();
   }
 
@@ -415,31 +424,34 @@ public class BotFilterSessionHandler implements LimboSessionHandler {
   private int getTimeout() {
     if (this.proxyPlayer.getRemoteAddress().getPort() == 0) {
       return Settings.IMP.MAIN.GEYSER_TIME_OUT;
-    } else {
-      return Settings.IMP.MAIN.TIME_OUT;
     }
+    return Settings.IMP.MAIN.TIME_OUT;
   }
 
-  static {
-    for (int i = 0; i < Settings.IMP.MAIN.FALLING_CHECK_TICKS; ++i) {
-      LOADED_CHUNK_SPEED_CACHE[i] = -((Math.pow(0.98, i) - 1) * 3.92);
+  private static double[] buildSpeedCache(int ticks) {
+    int safeTicks = Math.max(1, ticks);
+    double[] cache = new double[safeTicks];
+    for (int i = 0; i < safeTicks; ++i) {
+      cache[i] = -((Math.pow(0.98, i) - 1) * 3.92);
     }
+    return cache;
   }
 
   public static double getLoadedChunkSpeed(int ticks) {
-    if (ticks == -1) {
+    double[] cache = LOADED_CHUNK_SPEED_CACHE;
+    if (ticks < 0 || ticks >= cache.length) {
       return 0;
     }
-
-    return LOADED_CHUNK_SPEED_CACHE[ticks];
+    return cache[ticks];
   }
 
-  public static void setFallingCheckTotalTime(long time) {
-    FALLING_CHECK_TOTAL_TIME = time;
+  public static void configureFallingCheck(int ticks) {
+    int safeTicks = Math.max(1, ticks);
+    LOADED_CHUNK_SPEED_CACHE = buildSpeedCache(safeTicks);
+    FALLING_CHECK_TOTAL_TIME = safeTicks * 50L;
   }
 
   public enum CheckState {
-
     ONLY_POSITION,
     ONLY_CAPTCHA,
     CAPTCHA_POSITION,

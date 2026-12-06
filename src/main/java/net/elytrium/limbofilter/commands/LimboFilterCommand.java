@@ -25,12 +25,14 @@ import com.velocitypowered.api.proxy.ProxyServer;
 import com.velocitypowered.api.scheduler.ScheduledTask;
 import java.net.InetAddress;
 import java.text.MessageFormat;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import net.elytrium.commons.kyori.serialization.Serializer;
 import net.elytrium.limbofilter.LimboFilter;
@@ -41,44 +43,55 @@ import net.kyori.adventure.text.format.NamedTextColor;
 
 public class LimboFilterCommand implements SimpleCommand {
 
-  private static final List<UUID> PLAYERS_WITH_STATS = new ArrayList<>();
+  private static final Set<UUID> PLAYERS_WITH_STATS = ConcurrentHashMap.newKeySet();
 
   private static final List<Component> HELP_MESSAGE = List.of(
-      Component.text("This server is using LimboFilter and LimboAPI.", NamedTextColor.YELLOW),
-      Component.text("(C) 2021 - 2023 Elytrium", NamedTextColor.YELLOW),
-      Component.text("https://elytrium.net/github/", NamedTextColor.GREEN),
+      Component.text("Сервер защищён NoxFilter (на базе LimboFilter & LimboAPI).", NamedTextColor.YELLOW),
+      Component.text("(C) 2021 - 2026 Elytrium / Nox1s (LegendDev)", NamedTextColor.YELLOW),
+      Component.text("https://github.com/Nox1s/NoxFilter", NamedTextColor.GREEN),
       Component.empty()
   );
 
-  private static final Component AVAILABLE_SUBCOMMANDS_MESSAGE = Component.text("Available subcommands:", NamedTextColor.WHITE);
-  private static final Component NO_AVAILABLE_SUBCOMMANDS_MESSAGE = Component.text("There is no available subcommands for you.", NamedTextColor.WHITE);
+  private static final Component AVAILABLE_SUBCOMMANDS_MESSAGE = Component.text("Доступные подкоманды:", NamedTextColor.WHITE);
+  private static final Component NO_AVAILABLE_SUBCOMMANDS_MESSAGE = Component.text("У вас нет доступных подкоманд.", NamedTextColor.WHITE);
 
   private static ScheduledTask STATS_TASK;
 
   private final LimboFilter plugin;
-
-  private final Component reloadComponent;
   private final Component statsEnabledComponent;
   private final Component statsDisabledComponent;
 
   public LimboFilterCommand(LimboFilter plugin) {
     this.plugin = plugin;
-
-    if (STATS_TASK == null) {
-      ProxyServer server = this.plugin.getServer();
-      STATS_TASK = server.getScheduler().buildTask(
-          this.plugin,
-          () -> PLAYERS_WITH_STATS.stream()
-              .map(server::getPlayer)
-              .forEach(optionalPlayer -> optionalPlayer.ifPresent(
-                  player -> player.sendActionBar(this.createStatsComponent(player.getRemoteAddress().getAddress(), player.getPing()))))
-      ).repeat(1, TimeUnit.SECONDS).schedule();
-    }
+    rescheduleStatsTask(this);
 
     Serializer serializer = LimboFilter.getSerializer();
-    this.reloadComponent = serializer.deserialize(Settings.IMP.MAIN.STRINGS.RELOAD);
     this.statsEnabledComponent = serializer.deserialize(Settings.IMP.MAIN.STRINGS.STATS_ENABLED);
     this.statsDisabledComponent = serializer.deserialize(Settings.IMP.MAIN.STRINGS.STATS_DISABLED);
+  }
+
+  private static synchronized void rescheduleStatsTask(LimboFilterCommand commandInstance) {
+    if (STATS_TASK != null) {
+      STATS_TASK.cancel();
+    }
+    ProxyServer server = commandInstance.plugin.getServer();
+    STATS_TASK = server.getScheduler().buildTask(
+        commandInstance.plugin,
+        () -> {
+          for (UUID uuid : PLAYERS_WITH_STATS) {
+            server.getPlayer(uuid).ifPresentOrElse(
+                player -> player.sendActionBar(commandInstance.createStatsComponent(player.getRemoteAddress().getAddress(), player.getPing())),
+                () -> PLAYERS_WITH_STATS.remove(uuid)
+            );
+          }
+        }
+    ).repeat(1, TimeUnit.SECONDS).schedule();
+  }
+
+  public static void removeStatsPlayer(UUID uuid) {
+    if (uuid != null) {
+      PLAYERS_WITH_STATS.remove(uuid);
+    }
   }
 
   @Override
@@ -108,8 +121,7 @@ public class LimboFilterCommand implements SimpleCommand {
     CommandSource source = invocation.source();
     String[] args = invocation.arguments();
 
-    int argsAmount = args.length;
-    if (argsAmount > 0) {
+    if (args.length > 0) {
       try {
         Subcommand subcommand = Subcommand.valueOf(args[0].toUpperCase(Locale.ROOT));
         if (!subcommand.hasPermission(source)) {
@@ -129,7 +141,7 @@ public class LimboFilterCommand implements SimpleCommand {
   @Override
   public boolean hasPermission(Invocation invocation) {
     return Settings.IMP.MAIN.COMMAND_PERMISSION_STATE.HELP
-        .hasPermission(invocation.source(), "limbofilter.commands.help");
+        .hasPermission(invocation.source(), "limbofilter.admin.help");
   }
 
   private void showHelp(CommandSource source) {
@@ -139,7 +151,7 @@ public class LimboFilterCommand implements SimpleCommand {
         .filter(command -> command.hasPermission(source))
         .collect(Collectors.toList());
 
-    if (availableSubcommands.size() > 0) {
+    if (!availableSubcommands.isEmpty()) {
       source.sendMessage(AVAILABLE_SUBCOMMANDS_MESSAGE);
       availableSubcommands.forEach(command -> source.sendMessage(command.getMessageLine()));
     } else {
@@ -163,22 +175,20 @@ public class LimboFilterCommand implements SimpleCommand {
   }
 
   private enum Subcommand {
-    RELOAD("Reload config.", Settings.IMP.MAIN.COMMAND_PERMISSION_STATE.RELOAD,
+    RELOAD("Перезагрузить конфигурацию.", () -> Settings.IMP.MAIN.COMMAND_PERMISSION_STATE.RELOAD,
         (LimboFilterCommand parent, CommandSource source, String[] args) -> {
           parent.plugin.reload();
-          source.sendMessage(parent.reloadComponent);
+          source.sendMessage(LimboFilter.getSerializer().deserialize(Settings.IMP.MAIN.STRINGS.RELOAD));
         }),
-    STATS("Enable/Disable statistics of connections and blocked bots.", Settings.IMP.MAIN.COMMAND_PERMISSION_STATE.STATS,
+    STATS("Включить/выключить статистику подключений и отражённых ботов.", () -> Settings.IMP.MAIN.COMMAND_PERMISSION_STATE.STATS,
         (LimboFilterCommand parent, CommandSource source, String[] args) -> {
-          if (source instanceof Player) {
-            Player player = (Player) source;
+          if (source instanceof Player player) {
             UUID playerUuid = player.getUniqueId();
-            if (PLAYERS_WITH_STATS.contains(playerUuid)) {
-              PLAYERS_WITH_STATS.remove(playerUuid);
-              source.sendMessage(parent.statsDisabledComponent);
-            } else {
+            if (!PLAYERS_WITH_STATS.remove(playerUuid)) {
               PLAYERS_WITH_STATS.add(playerUuid);
               source.sendMessage(parent.statsEnabledComponent);
+            } else {
+              source.sendMessage(parent.statsDisabledComponent);
             }
           } else {
             source.sendMessage(parent.createStatsComponent(null, -1));
@@ -187,23 +197,23 @@ public class LimboFilterCommand implements SimpleCommand {
 
     private final String command;
     private final String description;
-    private final CommandPermissionState permissionState;
+    private final Supplier<CommandPermissionState> permissionSupplier;
     private final SubcommandExecutor executor;
 
-    Subcommand(String description, CommandPermissionState permissionState, SubcommandExecutor executor) {
-      this.permissionState = permissionState;
+    Subcommand(String description, Supplier<CommandPermissionState> permissionSupplier, SubcommandExecutor executor) {
       this.command = this.name().toLowerCase(Locale.ROOT);
       this.description = description;
+      this.permissionSupplier = permissionSupplier;
       this.executor = executor;
     }
 
     public boolean hasPermission(CommandSource source) {
-      return this.permissionState.hasPermission(source, "limbofilter.admin." + this.command);
+      return this.permissionSupplier.get().hasPermission(source, "limbofilter.admin." + this.command);
     }
 
     public Component getMessageLine() {
       return Component.textOfChildren(
-          Component.text("  /limbofilter " + this.command, NamedTextColor.GREEN),
+          Component.text("  /noxfilter " + this.command, NamedTextColor.GREEN),
           Component.text(" - ", NamedTextColor.DARK_GRAY),
           Component.text(this.description, NamedTextColor.YELLOW)
       );

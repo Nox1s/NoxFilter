@@ -44,7 +44,7 @@ public class Settings extends YamlConfig {
       "GSON_COLOR_DOWNSAMPLING - Same as GSON, but uses downsampling."
   })
   public Serializers SERIALIZER = Serializers.LEGACY_AMPERSAND;
-  public String PREFIX = "LimboFilter &6>>&f";
+  public String PREFIX = "NoxFilter &6>>&f";
 
   @Create
   public MAIN MAIN;
@@ -60,6 +60,8 @@ public class Settings extends YamlConfig {
     public List<String> BLOCKED_CLIENT_BRANDS = List.of("brand1", "brand2");
     @Comment("Time in milliseconds, how frequently will the cache list with verified players be reset. Before that time, verified players can join the server without passing antibot checks.")
     public long PURGE_CACHE_MILLIS = 3600000;
+    @Comment("Максимальное число верифицированных игроков в кеше RAM (защита от OOM при бот-атаках со случайными никами).")
+    public int MAX_CACHED_USERS = 100000;
     @Comment("Max attempts, which a player has to solve the captcha.")
     public int CAPTCHA_ATTEMPTS = 2;
     @Comment("Duration of Falling Check in Minecraft ticks (1 tick = 0.05 second, 20 ticks = 1 second).")
@@ -166,7 +168,6 @@ public class Settings extends YamlConfig {
     })
     public static class FILTER_AUTO_TOGGLE {
 
-      // TODO: Норм комменты
       @Comment("All players will bypass all anti-bot checks")
       public int ALL_BYPASS = 0;
 
@@ -220,8 +221,8 @@ public class Settings extends YamlConfig {
 
     public static class CAPTCHA_GENERATOR {
 
-      @Comment("Prepares Captcha packets, consumes x8 more RAM, but improves CPU performance during bot attacks. It's recommended to disable it, if you have less than 2GB of RAM.")
-      public boolean PREPARE_CAPTCHA_PACKETS = false;
+      @Comment("Предварительно сжимает пакеты капчи в Direct ByteBuf (~1.4 КБ вместо 16 КБ сырого массива и 0% нагрузки на CPU при бот-атаке).")
+      public boolean PREPARE_CAPTCHA_PACKETS = true;
       @Comment("List of paths to the background image to draw on captcha. Any format, 128x128 128x128 px (will be automatically resized and stretched to the correct size). [] if empty.")
       public List<String> BACKPLATE_PATHS = List.of("");
       @Comment("Path to the font files to draw on captcha (ttf), can be empty.")
@@ -256,7 +257,9 @@ public class Settings extends YamlConfig {
       @Comment("If enabled, both lowercase and uppercase captcha answers entered by players will be correct")
       public boolean IGNORE_CASE = true;
       public int LENGTH = 3;
-      public int IMAGES_COUNT = 1000;
+      public int IMAGES_COUNT = 256;
+      @Comment("Размер пачки при бесшовном фоновом обновлении пула капч (без удвоения расхода RAM).")
+      public int CAPTCHA_BATCH_SIZE = 32;
       public boolean NUMBER_SPELLING = false;
       @Comment({
           "Set to true if you want to verify the number spelling configuration.",
@@ -422,37 +425,37 @@ public class Settings extends YamlConfig {
     @Comment("Leave title fields empty to disable.")
     public static class STRINGS {
 
-      public String RELOAD = "{PRFX} &aReloaded successfully!";
+      public String RELOAD = "{PRFX} &aКонфигурация успешно перезагружена!";
 
-      public String CLIENT_SETTINGS_KICK = "{PRFX}{NL}&cYour client doesn't send settings packets.";
-      public String CLIENT_BRAND_KICK = "{PRFX}{NL}&cYour client doesn't send brand packet or it's blocked.";
-      public String PROXY_CHECK_KICK = "{PRFX}{NL}&cYour connection is suspicious.";
+      public String CLIENT_SETTINGS_KICK = "{PRFX}{NL}&cВаш клиент не отправил пакет настроек.";
+      public String CLIENT_BRAND_KICK = "{PRFX}{NL}&cВаш клиент не отправил пакет бренда или бренд заблокирован.";
+      public String PROXY_CHECK_KICK = "{PRFX}{NL}&cОбнаружено подозрительное соединение (Proxy/VPN).";
 
-      public String CHECKING_CHAT = "{PRFX} Bot-Filter check was started, please wait and don't move..";
+      public String CHECKING_CHAT = "{PRFX} &eЗапущена проверка на бота, пожалуйста, подождите и не двигайтесь...";
       public String CHECKING_TITLE = "{PRFX}";
-      public String CHECKING_SUBTITLE = "&aPlease wait..";
+      public String CHECKING_SUBTITLE = "&aПроверка соединения...";
 
-      public String CHECKING_CAPTCHA_CHAT = "{PRFX} &aPlease, solve the captcha, you have &6{0} &aattempts.";
-      public String CHECKING_WRONG_CAPTCHA_CHAT = "{PRFX} &cYou have entered the captcha incorrectly, you have &6{0} &cattempts left.";
-      public String CHECKING_CAPTCHA_TITLE = "&aPlease solve the captcha.";
-      public String CHECKING_CAPTCHA_SUBTITLE = "&aYou have &6{0} &aattempts.";
+      public String CHECKING_CAPTCHA_CHAT = "{PRFX} &aВведите код с картинки в чат. Осталось попыток: &6{0}&a.";
+      public String CHECKING_WRONG_CAPTCHA_CHAT = "{PRFX} &cНеверный код капчи! Осталось попыток: &6{0}&c.";
+      public String CHECKING_CAPTCHA_TITLE = "&aВведите капчу";
+      public String CHECKING_CAPTCHA_SUBTITLE = "&fПопыток осталось: &6{0}";
 
-      public String SUCCESSFUL_CRACKED = "{PRFX} &aSuccessfully passed the Bot-Filter check.";
-      public String SUCCESSFUL_PREMIUM_KICK = "{PRFX}{NL}&aSuccessfully passed Bot-Filter check.{NL}&6Please, rejoin the server!";
+      public String SUCCESSFUL_CRACKED = "{PRFX} &aПроверка успешно пройдена! Приятной игры.";
+      public String SUCCESSFUL_PREMIUM_KICK = "{PRFX}{NL}&aПроверка успешно пройдена!{NL}&6Пожалуйста, перезайдите на сервер.";
 
-      public String CAPTCHA_FAILED_KICK = "{PRFX}{NL}&cYou've mistaken in captcha check.{NL}&6Please, rejoin the server.";
-      public String FALLING_CHECK_FAILED_KICK = "{PRFX}{NL}&cFalling Check was failed.{NL}&6Please, rejoin the server.";
-      public String TIMES_UP = "{PRFX}{NL}&cYou have exceeded the maximum Bot-Filter check time.{NL}&6Please, rejoin the server.";
+      public String CAPTCHA_FAILED_KICK = "{PRFX}{NL}&cВы исчерпали попытки ввода капчи.{NL}&6Пожалуйста, перезайдите на сервер.";
+      public String FALLING_CHECK_FAILED_KICK = "{PRFX}{NL}&cПроверка физики падения не пройдена.{NL}&6Пожалуйста, перезайдите на сервер.";
+      public String TIMES_UP = "{PRFX}{NL}&cВремя прохождения проверки истекло.{NL}&6Пожалуйста, перезайдите на сервер.";
 
-      public String STATS_FORMAT = "&c&lTotal Blocked: &6&l{0} &c&l| Connections: &6&l{1}s &c&l| Pings: &6&l{2}s &c&l| Total Connections: &6&l{3} &c&l| L7 Ping: &6&l{4} &c&l| L4 Ping: &6&l{5}";
-      public String STATS_ENABLED = "{PRFX} &aNow you may see statistics in your action bar.";
-      public String STATS_DISABLED = "{PRFX} &cYou can no longer see statistics in your action bar.";
+      public String STATS_FORMAT = "&c&lОтражено: &6&l{0} &c&l| Входы: &6&l{1}с &c&l| Пинги: &6&l{2}с &c&l| Всего: &6&l{3} &c&l| L7: &6&l{4}мс &c&l| L4: &6&l{5}мс";
+      public String STATS_ENABLED = "{PRFX} &aОтображение статистики в ActionBar включено.";
+      public String STATS_DISABLED = "{PRFX} &cОтображение статистики в ActionBar выключено.";
 
-      public String SEND_PLAYER_SUCCESSFUL = "{PRFX} Successfully sent {0} to the filter limbo.";
-      public String SEND_SERVER_SUCCESSFUL = "{PRFX} Successfully sent {0} players from {1} to filter limbo.";
-      public String SEND_FAILED = "{PRFX} There is no registered servers or connected players named {0}.";
+      public String SEND_PLAYER_SUCCESSFUL = "{PRFX} &aИгрок {0} отправлен на проверку в лимбо.";
+      public String SEND_SERVER_SUCCESSFUL = "{PRFX} &aОтправлено {0} игроков с сервера {1} в лимбо фильтрации.";
+      public String SEND_FAILED = "{PRFX} &cСервер или онлайн-игрок с именем {0} не найден.";
 
-      public String CAPTCHA_NOT_READY_YET = "{PRFX} The captcha is not ready yet. Try again in a few seconds.";
+      public String CAPTCHA_NOT_READY_YET = "{PRFX} &eКапча ещё подготавливается, зайдите через пару секунд.";
     }
   }
 }

@@ -21,10 +21,12 @@ import com.velocitypowered.proxy.config.VelocityConfiguration;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.Collection;
-import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import net.elytrium.limbofilter.LimboFilter;
 import net.elytrium.limbofilter.Settings;
@@ -36,6 +38,7 @@ import net.elytrium.pcap.data.PcapError;
 import net.elytrium.pcap.handle.BpfProgram;
 import net.elytrium.pcap.handle.PcapHandle;
 import net.elytrium.pcap.layer.IP;
+import net.elytrium.pcap.layer.Layer;
 import net.elytrium.pcap.layer.Packet;
 import net.elytrium.pcap.layer.TCP;
 import net.elytrium.pcap.layer.data.LinkType;
@@ -44,31 +47,39 @@ import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 
 public class TcpListener {
 
-  private final LimboFilter plugin;
-  private final Map<InetAddress, TcpAwaitingPacket> tempPingTimestamp = new HashMap<>();
-  @MonotonicNonNull
-  private PcapHandle handle;
+  private static final int MAX_AWAITING_IPS = 65_536;
+  private static final AtomicBoolean PCAP_INITIALIZED = new AtomicBoolean(false);
 
-  static {
-    try {
-      Pcap.init();
-    } catch (PcapException e) {
-      throw new ExceptionInInitializerError(e);
-    }
-  }
+  private final LimboFilter plugin;
+  private final Map<InetAddress, TcpAwaitingPacket> tempPingTimestamp = new ConcurrentHashMap<>();
+  @MonotonicNonNull
+  private volatile PcapHandle handle;
 
   public TcpListener(LimboFilter plugin) {
     this.plugin = plugin;
   }
 
+  private static synchronized void ensurePcapInitialized() throws PcapException {
+    if (!PCAP_INITIALIZED.get()) {
+      Pcap.init();
+      PCAP_INITIALIZED.set(true);
+    }
+  }
+
   public void start() throws PcapException {
-    this.handle = Pcap.openLive(Settings.IMP.MAIN.TCP_LISTENER.INTERFACE_NAME, Settings.IMP.MAIN.TCP_LISTENER.SNAPLEN, 1,
+    ensurePcapInitialized();
+
+    PcapHandle liveHandle = Pcap.openLive(
+        Settings.IMP.MAIN.TCP_LISTENER.INTERFACE_NAME,
+        Settings.IMP.MAIN.TCP_LISTENER.SNAPLEN,
+        1,
         Settings.IMP.MAIN.TCP_LISTENER.TIMEOUT
     );
+    this.handle = liveHandle;
 
     int port = ((VelocityConfiguration) this.plugin.getServer().getConfiguration()).getBind().getPort();
-    BpfProgram filter = this.handle.compile("tcp and (dst port " + port + " or src port " + port + ")", 1);
-    this.handle.setFilter(filter);
+    BpfProgram filter = liveHandle.compile("tcp and (dst port " + port + " or src port " + port + ")", 1);
+    liveHandle.setFilter(filter);
     filter.free();
 
     Set<InetAddress> localAddresses = Pcap.findAllDevs().stream()
@@ -79,20 +90,21 @@ public class TcpListener {
         .map(InetSocketAddress::getAddress)
         .collect(Collectors.toSet());
 
-    LinkType datalink = this.handle.datalink();
-    new Thread(() -> {
+    LinkType datalink = liveHandle.datalink();
+    Thread captureThread = new Thread(() -> {
       Thread.currentThread().setContextClassLoader(LimboFilter.class.getClassLoader());
       long listenDelay = Settings.IMP.MAIN.TCP_LISTENER.LISTEN_DELAY;
+      Packet reusablePacket = new Packet();
 
       try {
-        this.handle.loop(-1, (packetHeader, rawPacket) -> {
+        liveHandle.loop(-1, (packetHeader, rawPacket) -> {
           try {
-            Packet packet = new Packet();
-            packet.decode(rawPacket, datalink);
-
-            // Ethernet/LinuxSLL -> IP -> TCP
-            IP ipPacket = (IP) packet.getLayers().get(1);
-            TCP tcpPacket = (TCP) packet.getLayers().get(2);
+            reusablePacket.getLayers().clear();
+            reusablePacket.decode(rawPacket, datalink);
+            List<Layer> layers = reusablePacket.getLayers();
+            if (layers.size() < 3 || !(layers.get(1) instanceof IP ipPacket) || !(layers.get(2) instanceof TCP tcpPacket)) {
+              return;
+            }
 
             if (localAddresses.contains(ipPacket.getSrcAddress()) && tcpPacket.isPsh() && tcpPacket.isAck()) {
               TcpAwaitingPacket previousPacket = this.tempPingTimestamp.get(ipPacket.getDstAddress());
@@ -114,35 +126,45 @@ public class TcpListener {
                 }
               }
             }
-          } catch (LayerDecodeException e) {
-            throw new IllegalStateException(e);
+          } catch (LayerDecodeException ignored) {
+            // Ignore malformed L2/L3/L4 frames during flood.
           }
         });
       } catch (PcapException e) {
         if (e.getError() != PcapError.ERROR_BREAK) {
-          throw new IllegalStateException(e);
+          LimboFilter.getLogger().warn("TCP listener stopped unexpectedly", e);
         }
       }
-    }).start();
+    }, "NoxFilter-TcpCapture");
+    captureThread.setDaemon(true);
+    captureThread.start();
   }
 
   public void registerAddress(InetAddress address) {
-    this.tempPingTimestamp.put(address, new TcpAwaitingPacket(Integer.MIN_VALUE, 0));
+    if (address != null && this.tempPingTimestamp.size() < MAX_AWAITING_IPS) {
+      this.tempPingTimestamp.put(address, new TcpAwaitingPacket(Integer.MIN_VALUE, 0L));
+    }
   }
 
   public void removeAddress(InetAddress address) {
-    this.tempPingTimestamp.remove(address);
+    if (address != null) {
+      this.tempPingTimestamp.remove(address);
+    }
   }
 
   public void stop() {
-    this.handle.breakLoop();
-    this.handle.close();
+    this.tempPingTimestamp.clear();
+    PcapHandle currentHandle = this.handle;
+    if (currentHandle != null) {
+      currentHandle.breakLoop();
+      currentHandle.close();
+    }
   }
 
-  private static class TcpAwaitingPacket {
+  private static final class TcpAwaitingPacket {
 
-    private int seq;
-    private long time;
+    private volatile int seq;
+    private volatile long time;
 
     private TcpAwaitingPacket(int seq, long time) {
       this.seq = seq;

@@ -37,14 +37,15 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Iterator;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
-import java.util.concurrent.ThreadPoolExecutor;
-import java.util.function.Function;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import javax.imageio.ImageIO;
@@ -59,28 +60,31 @@ import net.elytrium.limbofilter.captcha.painter.RenderedFont;
 
 public class CaptchaGenerator {
 
+  private static final ThreadLocal<byte[]> SCRATCH_CONVERT_BUFFER = ThreadLocal.withInitial(() -> new byte[MapData.MAP_SIZE]);
+  private static final ThreadLocal<byte[]> SCRATCH_ROTATE_BUFFER = ThreadLocal.withInitial(() -> new byte[MapData.MAP_SIZE]);
+
   private final CaptchaPainter painter;
   private final List<CraftMapCanvas> backplates = new ArrayList<>();
-  private final List<RenderedFont> fonts = new LinkedList<>();
-  private final List<byte[]> colors = new LinkedList<>();
+  private final List<RenderedFont> fonts = new ArrayList<>();
+  private final List<byte[]> colors = new ArrayList<>();
   private final LimboFilter plugin;
+  private final ThreadLocal<CraftMapCanvas> workerCanvas;
+  private final AtomicBoolean generating = new AtomicBoolean(false);
 
-  private ThreadPoolExecutor executor;
-  private boolean shouldStop;
-  private CachedCaptcha cachedCaptcha;
-  private CachedCaptcha tempCachedCaptcha;
-  private ThreadLocal<Iterator<CraftMapCanvas>> backplatesIterator;
-  private ThreadLocal<Iterator<RenderedFont>> fontIterator;
-  private ThreadLocal<Iterator<byte[]>> colorIterator;
+  private volatile boolean shutdownRequested;
+  private volatile CachedCaptcha cachedCaptcha;
+  private volatile ExecutorService coordinatorExecutor;
 
   public CaptchaGenerator(LimboFilter plugin) {
     this.plugin = plugin;
     if (Settings.IMP.MAIN.FRAMED_CAPTCHA.FRAMED_CAPTCHA_ENABLED) {
-      this.painter = new CaptchaPainter(
-          MapData.MAP_DIM_SIZE * Settings.IMP.MAIN.FRAMED_CAPTCHA.WIDTH,
-          MapData.MAP_DIM_SIZE * Settings.IMP.MAIN.FRAMED_CAPTCHA.HEIGHT);
+      int width = Settings.IMP.MAIN.FRAMED_CAPTCHA.WIDTH;
+      int height = Settings.IMP.MAIN.FRAMED_CAPTCHA.HEIGHT;
+      this.painter = new CaptchaPainter(MapData.MAP_DIM_SIZE * width, MapData.MAP_DIM_SIZE * height);
+      this.workerCanvas = ThreadLocal.withInitial(() -> new CraftMapCanvas(width, height));
     } else {
       this.painter = new CaptchaPainter(MapData.MAP_DIM_SIZE, MapData.MAP_DIM_SIZE);
+      this.workerCanvas = ThreadLocal.withInitial(() -> new CraftMapCanvas(1, 1));
     }
   }
 
@@ -88,9 +92,12 @@ public class CaptchaGenerator {
     try {
       for (String backplatePath : Settings.IMP.MAIN.CAPTCHA_GENERATOR.BACKPLATE_PATHS) {
         if (!backplatePath.isEmpty()) {
+          BufferedImage loaded = ImageIO.read(this.plugin.getFile(backplatePath));
+          if (loaded == null) {
+            throw new IllegalArgumentException("Unable to decode backplate image: " + backplatePath);
+          }
           CraftMapCanvas craftMapCanvas = this.createCraftMapCanvas();
-          craftMapCanvas.drawImage(this.resizeIfNeeded(ImageIO.read(this.plugin.getFile(backplatePath)),
-              this.painter.getWidth(), this.painter.getHeight()), this.painter.getWidth(), this.painter.getHeight());
+          craftMapCanvas.drawImage(this.resizeIfNeeded(loaded, this.painter.getWidth(), this.painter.getHeight()), this.painter.getWidth(), this.painter.getHeight());
           this.backplates.add(craftMapCanvas);
         }
       }
@@ -113,20 +120,15 @@ public class CaptchaGenerator {
     }
 
     this.fonts.clear();
-
     float fontSize = (float) Settings.IMP.MAIN.CAPTCHA_GENERATOR.RENDER_FONT_SIZE;
-
     if (Settings.IMP.MAIN.FRAMED_CAPTCHA.FRAMED_CAPTCHA_ENABLED && Settings.IMP.MAIN.FRAMED_CAPTCHA.AUTOSCALE_FONT) {
       fontSize *= Math.min(Settings.IMP.MAIN.FRAMED_CAPTCHA.WIDTH, Settings.IMP.MAIN.FRAMED_CAPTCHA.HEIGHT);
     }
 
     Map<TextAttribute, Object> textSettings = Map.of(
-        TextAttribute.SIZE,
-        fontSize,
-        TextAttribute.STRIKETHROUGH,
-        Settings.IMP.MAIN.CAPTCHA_GENERATOR.STRIKETHROUGH,
-        TextAttribute.UNDERLINE,
-        Settings.IMP.MAIN.CAPTCHA_GENERATOR.UNDERLINE
+        TextAttribute.SIZE, fontSize,
+        TextAttribute.STRIKETHROUGH, Settings.IMP.MAIN.CAPTCHA_GENERATOR.STRIKETHROUGH,
+        TextAttribute.UNDERLINE, Settings.IMP.MAIN.CAPTCHA_GENERATOR.UNDERLINE
     );
 
     if (Settings.IMP.MAIN.CAPTCHA_GENERATOR.USE_STANDARD_FONTS) {
@@ -136,7 +138,7 @@ public class CaptchaGenerator {
     }
 
     if (Settings.IMP.MAIN.CAPTCHA_GENERATOR.FONTS_PATH != null) {
-      Settings.IMP.MAIN.CAPTCHA_GENERATOR.FONTS_PATH.forEach(fontFile -> {
+      for (String fontFile : Settings.IMP.MAIN.CAPTCHA_GENERATOR.FONTS_PATH) {
         try {
           if (!fontFile.isEmpty()) {
             LimboFilter.getLogger().info("Loading font " + fontFile + ".");
@@ -147,63 +149,71 @@ public class CaptchaGenerator {
         } catch (FontFormatException | IOException e) {
           throw new IllegalArgumentException(e);
         }
-      });
+      }
+    }
+
+    if (this.fonts.isEmpty()) {
+      throw new IllegalStateException("No captcha fonts configured! Enable use-standard-fonts or specify fonts-path.");
     }
 
     if (Settings.IMP.MAIN.CAPTCHA_GENERATOR.GRADIENT.GRADIENT_ENABLED) {
       BufferedImage gradientImage = new BufferedImage(this.painter.getWidth(), this.painter.getHeight(), BufferedImage.TYPE_INT_RGB);
       int[] imageData = ((DataBufferInt) gradientImage.getRaster().getDataBuffer()).getData();
       Graphics2D graphics = gradientImage.createGraphics();
+      try {
+        ThreadLocalRandom random = ThreadLocalRandom.current();
+        Settings.MAIN.CAPTCHA_GENERATOR.GRADIENT settings = Settings.IMP.MAIN.CAPTCHA_GENERATOR.GRADIENT;
+        Color[] gradientColors = Settings.IMP.MAIN.CAPTCHA_GENERATOR.RGB_COLOR_LIST.stream()
+            .map(hex -> Color.decode("#" + hex))
+            .toArray(Color[]::new);
 
-      ThreadLocalRandom random = ThreadLocalRandom.current();
-      Settings.MAIN.CAPTCHA_GENERATOR.GRADIENT settings = Settings.IMP.MAIN.CAPTCHA_GENERATOR.GRADIENT;
+        List<Double> fractions = settings.FRACTIONS;
+        if (fractions == null || fractions.isEmpty()) {
+          double step = 1.0 / gradientColors.length;
+          fractions = IntStream.range(0, gradientColors.length).mapToDouble(i -> i * step).boxed().collect(Collectors.toList());
+        }
+        if (gradientColors.length != fractions.size()) {
+          throw new IllegalStateException("The color list and fraction list must contain the same number of elements");
+        }
 
-      Color[] colors = Settings.IMP.MAIN.CAPTCHA_GENERATOR.RGB_COLOR_LIST.stream().map(s -> Color.decode("#" + s)).toArray(Color[]::new);
-
-      List<Double> fractions = settings.FRACTIONS;
-
-      if (fractions == null || fractions.isEmpty()) {
-        double step = 1.0 / colors.length;
-        fractions = IntStream.range(0, colors.length).mapToDouble(i -> i * step).boxed().collect(Collectors.toList());
+        for (int i = 0; i < settings.GRADIENTS_COUNT; ++i) {
+          LinearGradientPaint paint = new LinearGradientPaint(
+              (float) settings.START_X + random.nextFloat() * (float) settings.START_X_RANDOMNESS * this.painter.getWidth(),
+              (float) settings.START_Y + random.nextFloat() * (float) settings.START_Y_RANDOMNESS * this.painter.getHeight(),
+              (float) settings.END_X - random.nextFloat() * (float) settings.END_X_RANDOMNESS * this.painter.getWidth(),
+              (float) settings.END_Y - random.nextFloat() * (float) settings.END_Y_RANDOMNESS * this.painter.getHeight(),
+              Floats.toArray(fractions),
+              gradientColors
+          );
+          graphics.setPaint(paint);
+          graphics.fillRect(0, 0, gradientImage.getWidth(), gradientImage.getHeight());
+          this.colors.add(MapPalette.imageToBytes(imageData, new byte[this.painter.getWidth() * this.painter.getHeight()], ProtocolVersion.MAXIMUM_VERSION));
+        }
+      } finally {
+        graphics.dispose();
       }
-
-      if (colors.length != fractions.size()) {
-        throw new IllegalStateException("The color list and fraction list must contain the same number of elements");
-      }
-
-      for (int i = 0; i < settings.GRADIENTS_COUNT; ++i) {
-        LinearGradientPaint paint = new LinearGradientPaint(
-            (float) settings.START_X + random.nextFloat() * (float) settings.START_X_RANDOMNESS * this.painter.getWidth(),
-            (float) settings.START_Y + random.nextFloat() * (float) settings.START_Y_RANDOMNESS * this.painter.getHeight(),
-            (float) settings.END_X - random.nextFloat() * (float) settings.END_X_RANDOMNESS * this.painter.getWidth(),
-            (float) settings.END_Y - random.nextFloat() * (float) settings.END_Y_RANDOMNESS * this.painter.getHeight(),
-            Floats.toArray(fractions), colors);
-
-        graphics.setPaint(paint);
-        graphics.fillRect(0, 0, gradientImage.getWidth(), gradientImage.getHeight());
-
-        this.colors.add(MapPalette.imageToBytes(imageData,
-            new byte[this.painter.getWidth() * this.painter.getHeight()],
-            ProtocolVersion.MAXIMUM_VERSION));
-      }
-
-      graphics.dispose();
     } else {
-      Settings.IMP.MAIN.CAPTCHA_GENERATOR.RGB_COLOR_LIST.forEach(e ->
-          this.colors.add(new byte[]{MapPalette.tryFastMatchColor(Integer.parseInt(e, 16) | 0xFF000000, ProtocolVersion.MAXIMUM_VERSION)}));
+      for (String hex : Settings.IMP.MAIN.CAPTCHA_GENERATOR.RGB_COLOR_LIST) {
+        int rgb = Integer.parseUnsignedInt(hex, 16) | 0xFF000000;
+        this.colors.add(new byte[]{MapPalette.tryFastMatchColor(rgb, ProtocolVersion.MAXIMUM_VERSION)});
+      }
     }
 
-    this.backplatesIterator = ThreadLocal.withInitial(this.backplates::listIterator);
-    this.fontIterator = ThreadLocal.withInitial(this.fonts::listIterator);
-    this.colorIterator = ThreadLocal.withInitial(this.colors::listIterator);
+    int totalImages = Math.max(1, Settings.IMP.MAIN.CAPTCHA_GENERATOR.IMAGES_COUNT);
+    this.cachedCaptcha = new CachedCaptcha(this.plugin, totalImages);
+    this.coordinatorExecutor = Executors.newSingleThreadExecutor(runnable -> {
+      Thread thread = new Thread(runnable, "NoxFilter-CaptchaCoordinator");
+      thread.setDaemon(true);
+      thread.setPriority(Thread.MIN_PRIORITY);
+      return thread;
+    });
   }
 
   private CraftMapCanvas createCraftMapCanvas() {
     if (Settings.IMP.MAIN.FRAMED_CAPTCHA.FRAMED_CAPTCHA_ENABLED) {
       return new CraftMapCanvas(Settings.IMP.MAIN.FRAMED_CAPTCHA.WIDTH, Settings.IMP.MAIN.FRAMED_CAPTCHA.HEIGHT);
-    } else {
-      return new CraftMapCanvas(1, 1);
     }
+    return new CraftMapCanvas(1, 1);
   }
 
   private RenderedFont getRenderedFont(Font font) {
@@ -211,7 +221,8 @@ public class CaptchaGenerator {
     int multiplierX = scaleFont ? Settings.IMP.MAIN.FRAMED_CAPTCHA.WIDTH : 1;
     int multiplierY = scaleFont ? Settings.IMP.MAIN.FRAMED_CAPTCHA.HEIGHT : 1;
 
-    return new RenderedFont(font,
+    return new RenderedFont(
+        font,
         new FontRenderContext(null, true, true),
         Settings.IMP.MAIN.CAPTCHA_GENERATOR.PATTERN.toCharArray(),
         Settings.IMP.MAIN.CAPTCHA_GENERATOR.FONT_LETTER_WIDTH * multiplierX,
@@ -226,214 +237,263 @@ public class CaptchaGenerator {
 
   private BufferedImage resizeIfNeeded(BufferedImage image, int width, int height) {
     if (image.getWidth() != width || image.getHeight() != height) {
-      BufferedImage resizedImage = new BufferedImage(width, height, image.getType());
-
+      int imageType = image.getType() == 0 ? BufferedImage.TYPE_INT_ARGB : image.getType();
+      BufferedImage resizedImage = new BufferedImage(width, height, imageType);
       Graphics2D graphics = resizedImage.createGraphics();
-      graphics.drawImage(image.getScaledInstance(width, height, Image.SCALE_SMOOTH), 0, 0, null);
-      graphics.dispose();
-
+      try {
+        graphics.drawImage(image.getScaledInstance(width, height, Image.SCALE_SMOOTH), 0, 0, null);
+      } finally {
+        graphics.dispose();
+      }
       return resizedImage;
-    } else {
-      return image;
     }
+    return image;
   }
 
-  private void rotate(MapData mapData) {
-    byte[] mapImage = mapData.getData();
-    byte[] temp = new byte[MapData.MAP_SIZE];
-    for (int y = 0; y < MapData.MAP_DIM_SIZE; y++) {
-      for (int x = 0; x < MapData.MAP_DIM_SIZE; x++) {
-        temp[y * MapData.MAP_DIM_SIZE + x] = mapImage[x * MapData.MAP_DIM_SIZE + MapData.MAP_DIM_SIZE - y - 1];
+  private static byte[] rotateInto(byte[] src, byte[] dest, int quarterTurns) {
+    int turns = quarterTurns & 3;
+    if (turns == 0) {
+      return src;
+    }
+    int dim = MapData.MAP_DIM_SIZE;
+    if (turns == 1) {
+      for (int y = 0; y < dim; y++) {
+        int dstRow = y * dim;
+        int srcCol = dim - 1 - y;
+        for (int x = 0; x < dim; x++) {
+          dest[dstRow + x] = src[x * dim + srcCol];
+        }
+      }
+    } else if (turns == 2) {
+      for (int y = 0; y < dim; y++) {
+        int dstRow = y * dim;
+        int srcRow = (dim - 1 - y) * dim;
+        for (int x = 0; x < dim; x++) {
+          dest[dstRow + x] = src[srcRow + (dim - 1 - x)];
+        }
+      }
+    } else {
+      for (int y = 0; y < dim; y++) {
+        int dstRow = y * dim;
+        for (int x = 0; x < dim; x++) {
+          dest[dstRow + x] = src[(dim - 1 - x) * dim + y];
+        }
       }
     }
-    System.arraycopy(temp, 0, mapImage, 0, MapData.MAP_SIZE);
+    return dest;
   }
 
-  @SuppressWarnings("StatementWithEmptyBody")
   public void generateImages() {
-    if (this.shouldStop) {
+    if (this.shutdownRequested || !this.generating.compareAndSet(false, true)) {
       return;
     }
-    this.shouldStop = true;
+    ExecutorService coordinator = this.coordinatorExecutor;
+    if (coordinator == null || coordinator.isShutdown()) {
+      this.generating.set(false);
+      return;
+    }
+    coordinator.execute(this::runBatchedGeneration);
+  }
 
-    if (this.tempCachedCaptcha != null) {
-      this.tempCachedCaptcha.dispose();
+  private void runBatchedGeneration() {
+    long startMillis = System.currentTimeMillis();
+    CachedCaptcha targetCache = this.cachedCaptcha;
+    if (targetCache == null || targetCache.isDisposed()) {
+      this.generating.set(false);
+      return;
     }
 
-    int threadsCount = Runtime.getRuntime().availableProcessors();
-    this.tempCachedCaptcha = new CachedCaptcha(this.plugin, threadsCount);
-    this.executor = (ThreadPoolExecutor) Executors.newFixedThreadPool(threadsCount);
-    ThreadGroup threadGroup = Thread.currentThread().getThreadGroup();
-    LinkedList<Thread> threads = new LinkedList<>();
-    this.executor.setThreadFactory(runnable -> {
-      Thread thread = new Thread(threadGroup, runnable, "CaptchaGeneratorThread");
-      threads.add(thread);
+    int totalCount = targetCache.capacity();
+    int workers = Math.max(1, Math.min(Runtime.getRuntime().availableProcessors(), totalCount));
+    int batchSize = Math.max(1, Math.min(Settings.IMP.MAIN.CAPTCHA_GENERATOR.CAPTCHA_BATCH_SIZE, totalCount));
+    AtomicInteger workerIdx = new AtomicInteger(0);
+    ExecutorService workerPool = Executors.newFixedThreadPool(workers, runnable -> {
+      Thread thread = new Thread(runnable, "NoxFilter-CaptchaWorker-" + workerIdx.getAndIncrement());
+      thread.setDaemon(true);
       thread.setPriority(Thread.MIN_PRIORITY);
       return thread;
     });
 
-    for (int i = 0; i < Settings.IMP.MAIN.CAPTCHA_GENERATOR.IMAGES_COUNT; ++i) {
-      this.executor.execute(() -> this.genNewPacket(this.tempCachedCaptcha));
+    try {
+      for (int batchStart = 0; batchStart < totalCount && !this.shutdownRequested && !targetCache.isDisposed(); batchStart += batchSize) {
+        int batchEnd = Math.min(totalCount, batchStart + batchSize);
+        int currentBatchCount = batchEnd - batchStart;
+        CountDownLatch batchLatch = new CountDownLatch(currentBatchCount);
+        ConcurrentLinkedQueue<CaptchaHolder> replacedHolders = new ConcurrentLinkedQueue<>();
+
+        for (int slot = batchStart; slot < batchEnd; slot++) {
+          final int targetSlot = slot;
+          workerPool.execute(() -> {
+            try {
+              if (!this.shutdownRequested && !targetCache.isDisposed()) {
+                CaptchaHolder created = this.createSlotHolder(targetCache);
+                CaptchaHolder evicted = targetCache.putSlot(targetSlot, created);
+                if (evicted != null) {
+                  replacedHolders.add(evicted);
+                }
+              }
+            } catch (RuntimeException e) {
+              LimboFilter.getLogger().error("Failed to generate captcha for slot {}", targetSlot, e);
+            } finally {
+              batchLatch.countDown();
+            }
+          });
+        }
+
+        batchLatch.await();
+        if (!replacedHolders.isEmpty()) {
+          this.plugin.scheduleDelayedRelease(replacedHolders);
+        }
+      }
+
+      CountDownLatch cleanupLatch = new CountDownLatch(workers);
+      for (int i = 0; i < workers; i++) {
+        workerPool.execute(() -> {
+          try {
+            this.plugin.getLimboFactory().releasePreparedPacketThread(Thread.currentThread());
+            this.workerCanvas.remove();
+            SCRATCH_CONVERT_BUFFER.remove();
+            SCRATCH_ROTATE_BUFFER.remove();
+          } finally {
+            cleanupLatch.countDown();
+          }
+        });
+      }
+      cleanupLatch.await();
+
+      if (!this.shutdownRequested) {
+        LimboFilter.getLogger().info("Captcha pool ({} items) updated in-place in {} ms.", totalCount, System.currentTimeMillis() - startMillis);
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    } finally {
+      workerPool.shutdownNow();
+      this.generating.set(false);
     }
-
-    long start = System.currentTimeMillis();
-    this.executor.execute(() -> {
-      while (this.executor.getCompletedTaskCount() != Settings.IMP.MAIN.CAPTCHA_GENERATOR.IMAGES_COUNT) {
-        // Busy wait.
-      }
-
-      LimboFilter.getLogger().info("Captcha generated in " + (System.currentTimeMillis() - start) + " ms.");
-
-      if (this.cachedCaptcha != null) {
-        this.cachedCaptcha.dispose();
-      }
-
-      threads.forEach(this.plugin.getLimboFactory()::releasePreparedPacketThread);
-      threads.clear();
-
-      this.cachedCaptcha = this.tempCachedCaptcha;
-      this.tempCachedCaptcha = null;
-      this.cachedCaptcha.build();
-      this.executor.shutdown();
-      this.shouldStop = false;
-    });
   }
 
-  public void genNewPacket(CachedCaptcha cachedCaptcha) {
-    Pair<String, String> answer = this.randomAnswer();
+  private CaptchaHolder createSlotHolder(CachedCaptcha targetCache) {
+    ThreadLocalRandom random = ThreadLocalRandom.current();
+    Pair<String, String> answer = this.randomAnswer(random);
 
-    CraftMapCanvas map;
+    CraftMapCanvas canvas = this.workerCanvas.get();
     if (this.backplates.isEmpty()) {
-      map = this.createCraftMapCanvas();
+      canvas.clear();
     } else {
-      if (!this.backplatesIterator.get().hasNext()) {
-        this.backplatesIterator.set(this.backplates.listIterator());
+      canvas.copyFrom(this.backplates.get(random.nextInt(this.backplates.size())));
+    }
+
+    RenderedFont font = this.fonts.get(random.nextInt(this.fonts.size()));
+    byte[] color = this.colors.get(random.nextInt(this.colors.size()));
+
+    canvas.drawImageCraft(this.painter.drawCaptcha(font, color, answer.key()), this.painter.getWidth(), this.painter.getHeight());
+
+    int tileCount = canvas.getWidth() * canvas.getHeight();
+    int[] tileRotations = new int[tileCount];
+    if (Settings.IMP.MAIN.FRAMED_CAPTCHA.FRAMED_CAPTCHA_ENABLED) {
+      double chance = Settings.IMP.MAIN.FRAMED_CAPTCHA.FRAME_ROTATION_CHANCE;
+      for (int i = 0; i < tileCount; i++) {
+        if (random.nextDouble() <= chance) {
+          tileRotations[i] = random.nextInt(4);
+        }
       }
-
-      map = new CraftMapCanvas(this.backplatesIterator.get().next());
     }
 
-    if (!this.fontIterator.get().hasNext()) {
-      this.fontIterator.set(this.fonts.listIterator());
-    }
-
-    map.drawImageCraft(this.painter.drawCaptcha(this.fontIterator.get().next(), this.nextColor(), answer.key()),
-        this.painter.getWidth(), this.painter.getHeight());
-    map.drawImage(this.painter.drawCurves(), this.painter.getWidth(), this.painter.getHeight());
-
-    Function<MapPalette.MapVersion, MinecraftPacket[]> packet
-        = mapVersion -> {
-          ThreadLocalRandom random = ThreadLocalRandom.current();
-          MinecraftPacket[] packets = new MinecraftPacket[map.getWidth() * map.getHeight()];
-
-          for (int mapId = 0; mapId < packets.length; mapId++) {
-            MapData mapData = map.getMapData(mapId, mapVersion);
-            if (Settings.IMP.MAIN.FRAMED_CAPTCHA.FRAMED_CAPTCHA_ENABLED
-                && random.nextDouble() <= Settings.IMP.MAIN.FRAMED_CAPTCHA.FRAME_ROTATION_CHANCE) {
-              for (int j = 0; j < random.nextInt(4); ++j) {
-                this.rotate(mapData);
-              }
-            }
-            packets[mapId] = (MinecraftPacket) this.plugin.getPacketFactory().createMapDataPacket(mapId, (byte) 0, mapData);
-          }
-
-          return packets;
-        };
     MinecraftPacket[] packets17;
     if (this.plugin.getLimboFactory().getPrepareMinVersion().compareTo(ProtocolVersion.MINECRAFT_1_7_6) <= 0) {
-      int mapCount = map.getWidth() * map.getHeight();
-      packets17 = new MinecraftPacket[MapData.MAP_DIM_SIZE * mapCount];
-      for (int mapId = 0; mapId < mapCount; mapId++) {
-        MapData[] maps17Data = map.getMaps17Data(mapId);
-        for (int i = 0; i < MapData.MAP_DIM_SIZE; ++i) {
-          packets17[mapId * MapData.MAP_DIM_SIZE + i] =
-              (MinecraftPacket) this.plugin.getPacketFactory().createMapDataPacket(mapId, (byte) 0, maps17Data[i]);
+      packets17 = new MinecraftPacket[MapData.MAP_DIM_SIZE * tileCount];
+      for (int mapId = 0; mapId < tileCount; mapId++) {
+        MapData[] maps17Data = canvas.getMaps17Data(mapId);
+        for (int col = 0; col < MapData.MAP_DIM_SIZE; ++col) {
+          packets17[mapId * MapData.MAP_DIM_SIZE + col] = (MinecraftPacket) this.plugin.getPacketFactory().createMapDataPacket(mapId, (byte) 0, maps17Data[col]);
         }
       }
     } else {
       packets17 = new MinecraftPacket[0];
     }
 
-    cachedCaptcha.addCaptchaPacket(answer.value(), packets17, packet);
+    return targetCache.buildHolder(
+        answer.value(),
+        packets17,
+        tileCount,
+        (tileIdx, mapVersion) -> {
+          byte[] converted = canvas.convertInto(tileIdx, mapVersion, SCRATCH_CONVERT_BUFFER.get());
+          byte[] finalPixels = rotateInto(converted, SCRATCH_ROTATE_BUFFER.get(), tileRotations[tileIdx]);
+          return (MinecraftPacket) this.plugin.getPacketFactory().createMapDataPacket(tileIdx, (byte) 0, new MapData(finalPixels));
+        },
+        mapVersion -> {
+          MinecraftPacket[] packets = new MinecraftPacket[tileCount];
+          for (int mapId = 0; mapId < tileCount; mapId++) {
+            int turns = tileRotations[mapId];
+            byte[] heapPixels = new byte[MapData.MAP_SIZE];
+            if (turns == 0) {
+              canvas.convertInto(mapId, mapVersion, heapPixels);
+            } else {
+              byte[] temp = canvas.convertInto(mapId, mapVersion, SCRATCH_CONVERT_BUFFER.get());
+              rotateInto(temp, heapPixels, turns);
+            }
+            packets[mapId] = (MinecraftPacket) this.plugin.getPacketFactory().createMapDataPacket(mapId, (byte) 0, new MapData(heapPixels));
+          }
+          return packets;
+        }
+    );
   }
 
   public void shutdown() {
-    this.shouldStop = true;
-    if (this.executor != null) {
-      this.executor.shutdownNow();
+    this.shutdownRequested = true;
+    ExecutorService coordinator = this.coordinatorExecutor;
+    if (coordinator != null) {
+      coordinator.shutdownNow();
     }
-
-    if (this.tempCachedCaptcha != null) {
-      this.tempCachedCaptcha.dispose();
-    }
-
-    if (this.cachedCaptcha != null) {
-      this.cachedCaptcha.dispose();
+    CachedCaptcha current = this.cachedCaptcha;
+    this.cachedCaptcha = null;
+    if (current != null) {
+      current.dispose();
     }
   }
 
   public CaptchaHolder getNextCaptcha() {
-    if (this.cachedCaptcha == null) {
-      return null;
-    } else {
-      return this.cachedCaptcha.getNextCaptcha();
-    }
+    CachedCaptcha current = this.cachedCaptcha;
+    return current == null ? null : current.getNextCaptcha();
   }
 
   private String spellNumber(int number) {
     StringBuilder result = new StringBuilder();
-
     Map<String, String> exceptions = Settings.IMP.MAIN.CAPTCHA_GENERATOR.NUMBER_SPELLING_EXCEPTIONS;
     List<List<String>> words = Settings.IMP.MAIN.CAPTCHA_GENERATOR.NUMBER_SPELLING_WORDS;
 
     int idx = Settings.IMP.MAIN.CAPTCHA_GENERATOR.LENGTH;
-    String n = String.valueOf(number);
+    String remaining = String.valueOf(number);
 
-    while (!n.isEmpty()) {
-      if (exceptions.containsKey(n)) {
-        result.append(exceptions.get(n)).append(' ');
+    while (!remaining.isEmpty()) {
+      if (exceptions.containsKey(remaining)) {
+        result.append(exceptions.get(remaining)).append(' ');
         break;
       }
-
       idx--;
-
-      int digit = n.charAt(0) - '0';
+      int digit = remaining.charAt(0) - '0';
       String word = words.get(idx).get(digit);
-
       if (word != null && !word.isBlank()) {
         result.append(word).append(' ');
       }
-
-      n = n.substring(1);
+      remaining = remaining.substring(1);
     }
-
     return result.toString();
   }
 
-  private Pair<String, String> randomAnswer() {
+  private Pair<String, String> randomAnswer(ThreadLocalRandom random) {
     int length = Settings.IMP.MAIN.CAPTCHA_GENERATOR.LENGTH;
     if (!Settings.IMP.MAIN.CAPTCHA_GENERATOR.NUMBER_SPELLING) {
       String pattern = Settings.IMP.MAIN.CAPTCHA_GENERATOR.PATTERN;
-
       char[] text = new char[length];
       for (int i = 0; i < length; ++i) {
-        text[i] = pattern.charAt(ThreadLocalRandom.current().nextInt(pattern.length()));
+        text[i] = pattern.charAt(random.nextInt(pattern.length()));
       }
-
       String answer = new String(text);
       return Pair.of(answer, answer);
-    } else {
-      int min = (int) Math.pow(10, length - 1);
-      final int value = ThreadLocalRandom.current().nextInt(min, min * 10);
-      return Pair.of(this.spellNumber(value), String.valueOf(value));
     }
-  }
-
-  private byte[] nextColor() {
-    if (!this.colorIterator.get().hasNext()) {
-      this.colorIterator.set(this.colors.listIterator());
-    }
-
-    return this.colorIterator.get().next();
+    int min = (int) Math.pow(10, length - 1);
+    int value = random.nextInt(min, min * 10);
+    return Pair.of(this.spellNumber(value), String.valueOf(value));
   }
 }

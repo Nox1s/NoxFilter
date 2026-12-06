@@ -17,42 +17,36 @@
 
 package net.elytrium.limbofilter.captcha.painter;
 
-import java.awt.BasicStroke;
-import java.awt.Color;
-import java.awt.Graphics2D;
-import java.awt.geom.CubicCurve2D;
-import java.awt.geom.PathIterator;
-import java.awt.geom.Point2D;
-import java.awt.image.BufferedImage;
-import java.awt.image.DataBufferInt;
+import com.velocitypowered.api.network.ProtocolVersion;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
-import java.util.Iterator;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
-import java.util.stream.Collectors;
 import net.elytrium.limboapi.api.protocol.packets.data.MapPalette;
 import net.elytrium.limbofilter.Settings;
 
-public class CaptchaPainter {
+public final class CaptchaPainter {
 
-  private final ThreadLocalRandom random = ThreadLocalRandom.current();
+  private static final int BEZIER_SEGMENTS = 64;
+
   private final ThreadLocal<byte[][]> buffers;
-  private final List<CaptchaEffect> effects = new LinkedList<>();
-  private final List<Color> curveColor;
+  private final List<CaptchaEffect> effects = new ArrayList<>(2);
+  private final byte[] curvePaletteColors;
   private final int width;
   private final int height;
-  private ThreadLocal<Iterator<Color>> curveColorIterator;
 
   public CaptchaPainter(int width, int height) {
+    ThreadLocalRandom initRandom = ThreadLocalRandom.current();
     if (Settings.IMP.MAIN.CAPTCHA_GENERATOR.FONT_RIPPLE) {
       RippleEffect.AxisConfig vertical = new RippleEffect.AxisConfig(
-          this.random.nextDouble() * 2 * Math.PI, (1 + this.random.nextDouble() * 2) * Math.PI,
+          initRandom.nextDouble() * 2 * Math.PI,
+          (1 + initRandom.nextDouble() * 2) * Math.PI,
           height / Settings.IMP.MAIN.CAPTCHA_GENERATOR.FONT_RIPPLE_AMPLITUDE_HEIGHT
       );
       RippleEffect.AxisConfig horizontal = new RippleEffect.AxisConfig(
-          this.random.nextDouble() * 2 * Math.PI, (2 + this.random.nextDouble() * 2) * Math.PI,
+          initRandom.nextDouble() * 2 * Math.PI,
+          (2 + initRandom.nextDouble() * 2) * Math.PI,
           width / Settings.IMP.MAIN.CAPTCHA_GENERATOR.FONT_RIPPLE_AMPLITUDE_WIDTH
       );
       this.effects.add(new RippleEffect(vertical, horizontal, width, height));
@@ -60,60 +54,141 @@ public class CaptchaPainter {
 
     this.effects.add(new OutlineEffect(Settings.IMP.MAIN.CAPTCHA_GENERATOR.FONT_OUTLINE_OVERRIDE_RADIUS));
 
-    int length = (int) this.effects.stream().filter(CaptchaEffect::shouldCopy).count();
-    this.buffers = ThreadLocal.withInitial(() -> new byte[length + 1][width * height]);
+    int copyBuffers = (int) this.effects.stream().filter(CaptchaEffect::shouldCopy).count();
+    this.buffers = ThreadLocal.withInitial(() -> new byte[copyBuffers + 1][width * height]);
     this.width = width;
     this.height = height;
 
-    if (!Settings.IMP.MAIN.CAPTCHA_GENERATOR.CURVES_COLORS.isEmpty()) {
-      this.curveColor = Settings.IMP.MAIN.CAPTCHA_GENERATOR.CURVES_COLORS.stream()
-          .map(c -> new Color(Integer.parseInt(c, 16)))
-          .collect(Collectors.toUnmodifiableList());
-      this.curveColorIterator = ThreadLocal.withInitial(this.curveColor::iterator);
+    List<String> rawCurveColors = Settings.IMP.MAIN.CAPTCHA_GENERATOR.CURVES_COLORS;
+    if (!rawCurveColors.isEmpty()) {
+      byte[] parsed = new byte[rawCurveColors.size()];
+      for (int i = 0; i < rawCurveColors.size(); i++) {
+        int rgb = Integer.parseUnsignedInt(rawCurveColors.get(i), 16) | 0xFF000000;
+        parsed[i] = MapPalette.tryFastMatchColor(rgb, ProtocolVersion.MAXIMUM_VERSION);
+      }
+      this.curvePaletteColors = parsed;
     } else {
-      this.curveColor = null;
+      this.curvePaletteColors = new byte[0];
     }
   }
 
   public byte[] drawCaptcha(RenderedFont font, byte[] foreground, String text) {
     int bufferCnt = 0;
-    byte[][] buffers = this.buffers.get();
-    byte[] image = buffers[bufferCnt];
+    byte[][] localBuffers = this.buffers.get();
+    byte[] image = localBuffers[bufferCnt];
     Arrays.fill(image, MapPalette.TRANSPARENT);
     this.drawText(image, font, foreground, text);
 
-    for (CaptchaEffect e : this.effects) {
-      if (e.shouldCopy()) {
-        byte[] newImage = buffers[++bufferCnt];
-        Arrays.fill(newImage, MapPalette.TRANSPARENT);
-        e.filter(this.width, this.height, image, newImage);
-        image = newImage;
+    for (CaptchaEffect effect : this.effects) {
+      if (effect.shouldCopy()) {
+        byte[] nextImage = localBuffers[++bufferCnt];
+        Arrays.fill(nextImage, MapPalette.TRANSPARENT);
+        effect.filter(this.width, this.height, image, nextImage);
+        image = nextImage;
       } else {
-        e.filter(this.width, this.height, image, image);
+        effect.filter(this.width, this.height, image, image);
       }
     }
 
+    this.drawCurvesOnto(image);
     return image;
   }
 
-  public int[] drawCurves() {
-    if (this.curveColor == null || Settings.IMP.MAIN.CAPTCHA_GENERATOR.CURVES_AMOUNT == 0) {
-      return null;
+  private void drawCurvesOnto(byte[] image) {
+    int curvesAmount = Settings.IMP.MAIN.CAPTCHA_GENERATOR.CURVES_AMOUNT;
+    int curveSize = Settings.IMP.MAIN.CAPTCHA_GENERATOR.CURVE_SIZE;
+    if (this.curvePaletteColors.length == 0 || curvesAmount <= 0 || curveSize <= 0) {
+      return;
     }
 
-    BufferedImage bufferedImage = this.createImage();
-    Graphics2D graphics = (Graphics2D) bufferedImage.getGraphics();
-    if (!this.curveColorIterator.get().hasNext()) {
-      this.curveColorIterator.set(this.curveColor.iterator());
+    ThreadLocalRandom random = ThreadLocalRandom.current();
+    byte color = this.curvePaletteColors[random.nextInt(this.curvePaletteColors.length)];
+    int radius = Math.max(0, (curveSize - 1) / 2);
+
+    for (int i = 0; i < curvesAmount; ++i) {
+      this.rasterizeCubicCurve(image, color, radius, random);
+    }
+  }
+
+  private void rasterizeCubicCurve(byte[] image, byte color, int radius, ThreadLocalRandom random) {
+    double x0;
+    double y0;
+    double x3;
+    double y3;
+    if (random.nextBoolean()) {
+      x0 = random.nextDouble() * this.width;
+      y0 = random.nextDouble() * 0.1 * this.height;
+      x3 = random.nextDouble() * this.width;
+      y3 = (0.8 + 0.1 * random.nextDouble()) * this.height;
+    } else {
+      x0 = random.nextDouble() * 0.1 * this.width;
+      y0 = random.nextDouble() * this.height;
+      x3 = (0.8 + 0.1 * random.nextDouble()) * this.width;
+      y3 = random.nextDouble() * this.height;
     }
 
-    graphics.setColor(this.curveColorIterator.get().next());
+    double x1 = random.nextDouble() * this.width;
+    double y1 = random.nextDouble() * this.height;
+    double x2 = random.nextDouble() * this.width;
+    double y2 = random.nextDouble() * this.height;
 
-    for (int i = 0; i < Settings.IMP.MAIN.CAPTCHA_GENERATOR.CURVES_AMOUNT; ++i) {
-      this.addCurve(graphics);
+    int prevX = (int) Math.round(x0);
+    int prevY = (int) Math.round(y0);
+    double invSteps = 1.0 / BEZIER_SEGMENTS;
+
+    for (int step = 1; step <= BEZIER_SEGMENTS; step++) {
+      double t = step * invSteps;
+      double u = 1.0 - t;
+      double b0 = u * u * u;
+      double b1 = 3.0 * u * u * t;
+      double b2 = 3.0 * u * t * t;
+      double b3 = t * t * t;
+
+      int currX = (int) Math.round(b0 * x0 + b1 * x1 + b2 * x2 + b3 * x3);
+      int currY = (int) Math.round(b0 * y0 + b1 * y1 + b2 * y2 + b3 * y3);
+      this.drawThickLine(image, prevX, prevY, currX, currY, radius, color);
+      prevX = currX;
+      prevY = currY;
     }
+  }
 
-    return ((DataBufferInt) bufferedImage.getRaster().getDataBuffer()).getData();
+  private void drawThickLine(byte[] image, int x0, int y0, int x1, int y1, int radius, byte color) {
+    int dx = Math.abs(x1 - x0);
+    int dy = Math.abs(y1 - y0);
+    int sx = x0 < x1 ? 1 : -1;
+    int sy = y0 < y1 ? 1 : -1;
+    int err = dx - dy;
+
+    int cx = x0;
+    int cy = y0;
+    while (true) {
+      this.plotBrush(image, cx, cy, radius, color);
+      if (cx == x1 && cy == y1) {
+        break;
+      }
+      int e2 = err << 1;
+      if (e2 > -dy) {
+        err -= dy;
+        cx += sx;
+      }
+      if (e2 < dx) {
+        err += dx;
+        cy += sy;
+      }
+    }
+  }
+
+  private void plotBrush(byte[] image, int centerX, int centerY, int radius, byte color) {
+    int minY = Math.max(0, centerY - radius);
+    int maxY = Math.min(this.height - 1, centerY + radius);
+    int minX = Math.max(0, centerX - radius);
+    int maxX = Math.min(this.width - 1, centerX + radius);
+    for (int py = minY; py <= maxY; py++) {
+      int rowOffset = py * this.width;
+      for (int px = minX; px <= maxX; px++) {
+        image[rowOffset + px] = color;
+      }
+    }
   }
 
   private void drawText(byte[] image, RenderedFont font, byte[] colors, String text) {
@@ -123,83 +198,39 @@ public class CaptchaPainter {
 
     int offsetX = Settings.IMP.MAIN.CAPTCHA_GENERATOR.LETTER_OFFSET_X * multiplierX;
     int offsetY = Settings.IMP.MAIN.CAPTCHA_GENERATOR.LETTER_OFFSET_Y * multiplierY;
-    int x = offsetX;
-    int y = offsetY;
+    int cursorX = offsetX;
+    int cursorY = offsetY;
     int spacingX = Settings.IMP.MAIN.CAPTCHA_GENERATOR.FONT_LETTER_SPACING_X * multiplierX;
     int spacingY = Settings.IMP.MAIN.CAPTCHA_GENERATOR.FONT_LETTER_SPACING_Y * multiplierY;
     boolean eachWordOnSeparateLine = Settings.IMP.MAIN.CAPTCHA_GENERATOR.EACH_WORD_ON_SEPARATE_LINE;
 
-    for (char c : text.toCharArray()) {
-      RenderedFont.Glyph glyph = font.getGlyph(c);
+    for (int idx = 0; idx < text.length(); idx++) {
+      char ch = text.charAt(idx);
+      RenderedFont.Glyph glyph = font.getGlyph(ch);
       if (glyph == null) {
-        throw new IllegalStateException("Missing glyph: " + c);
+        throw new IllegalStateException("Missing glyph: " + ch);
       }
       BitSet data = glyph.getGlyphData();
+      int glyphWidth = glyph.getWidth();
+      int glyphHeight = glyph.getHeight();
 
-      int width = glyph.getWidth();
-      int height = glyph.getHeight();
-
-      for (int i = 0; i < width; ++i) {
-        for (int j = 0; j < height; ++j) {
-          if (data.get(j * width + i)) {
-            int localX = i + x;
-            int localY = j + y;
-            if (localX >= 0 && localY >= y && localX < this.width && localY < this.height) {
-              image[localY * this.width + localX] = colors[(localY * this.width + localX) % colors.length];
+      for (int i = 0; i < glyphWidth; ++i) {
+        for (int j = 0; j < glyphHeight; ++j) {
+          if (data.get(j * glyphWidth + i)) {
+            int localX = i + cursorX;
+            int localY = j + cursorY;
+            if (localX >= 0 && localY >= 0 && localX < this.width && localY < this.height) {
+              int pixelIndex = localY * this.width + localX;
+              image[pixelIndex] = colors[pixelIndex % colors.length];
             }
           }
         }
       }
 
-      x += spacingX + width;
-      if (x > this.width - offsetX || (eachWordOnSeparateLine && c == ' ')) {
-        x = offsetX;
-        y += spacingY + (height / 2);
-      }
-    }
-  }
-
-  private BufferedImage createImage() {
-    return new BufferedImage(this.width, this.height, BufferedImage.TYPE_INT_ARGB);
-  }
-
-  private void addCurve(Graphics2D graphics) {
-    if (Settings.IMP.MAIN.CAPTCHA_GENERATOR.CURVE_SIZE != 0) {
-      CubicCurve2D cubicCurve;
-
-      if (this.random.nextBoolean()) {
-        cubicCurve = new CubicCurve2D.Double(
-            this.random.nextDouble() * this.width, this.random.nextDouble() * 0.1 * this.height,
-            this.random.nextDouble() * this.width, this.random.nextDouble() * this.height,
-            this.random.nextDouble() * this.width, this.random.nextDouble() * this.height,
-            this.random.nextDouble() * this.width, (0.8 + 0.1 * this.random.nextDouble()) * this.height
-        );
-      } else {
-        cubicCurve = new CubicCurve2D.Double(
-            this.random.nextDouble() * 0.1 * this.width, this.random.nextDouble() * this.height,
-            this.random.nextDouble() * this.width, this.random.nextDouble() * this.height,
-            this.random.nextDouble() * this.width, this.random.nextDouble() * this.height,
-            (0.8 + 0.1 * this.random.nextDouble()) * this.width, this.random.nextDouble() * this.height
-        );
-      }
-
-      double[] coords = new double[6];
-      PathIterator pathIterator = cubicCurve.getPathIterator(null, 0.1);
-      pathIterator.currentSegment(coords);
-      Point2D.Double prev = new Point2D.Double(coords[0], coords[1]);
-      pathIterator.next();
-
-      graphics.setStroke(new BasicStroke(Settings.IMP.MAIN.CAPTCHA_GENERATOR.CURVE_SIZE));
-
-      while (!pathIterator.isDone()) {
-        int currentSegment = pathIterator.currentSegment(coords);
-        if (currentSegment == PathIterator.SEG_MOVETO || currentSegment == PathIterator.SEG_LINETO) {
-          Point2D.Double point = new Point2D.Double(coords[0], coords[1]);
-          graphics.drawLine((int) prev.x, (int) prev.y, (int) point.x, (int) point.y);
-          prev = point;
-        }
-
-        pathIterator.next();
+      cursorX += spacingX + glyphWidth;
+      if (cursorX > this.width - offsetX || (eachWordOnSeparateLine && ch == ' ')) {
+        cursorX = offsetX;
+        cursorY += spacingY + (glyphHeight / 2);
       }
     }
   }
