@@ -37,13 +37,15 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.nio.file.Path;
+import java.util.Collection;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import net.elytrium.commons.kyori.serialization.Serializer;
 import net.elytrium.commons.kyori.serialization.Serializers;
-import net.elytrium.commons.utils.updates.UpdatesChecker;
 import net.elytrium.limboapi.api.Limbo;
 import net.elytrium.limboapi.api.LimboFactory;
 import net.elytrium.limboapi.api.chunk.VirtualWorld;
@@ -79,11 +81,12 @@ import org.slf4j.Logger;
 
 @Plugin(
     id = "limbofilter",
-    name = "LimboFilter",
+    name = "NoxFilter",
     version = BuildConstants.FILTER_VERSION,
-    url = "https://elytrium.net/",
+    url = "https://github.com/Nox1s/NoxFilter",
     authors = {
         "Elytrium (https://elytrium.net/)",
+        "Nox1s (LegendDev)"
     },
     dependencies = {
         @Dependency(id = "limboapi")
@@ -91,12 +94,17 @@ import org.slf4j.Logger;
 )
 public class LimboFilter {
 
+  private static final long IPV4_HIGH_MARKER = 0xFFFFL;
+  private static final long ESTIMATED_COMPRESSED_MAP_BYTES = 1400L;
+
   @MonotonicNonNull
   private static Logger LOGGER;
   @MonotonicNonNull
   private static Serializer SERIALIZER;
 
-  private final Map<String, CachedUser> cachedFilterChecks = new ConcurrentHashMap<>();
+  private final Object reloadLock = new Object();
+  private final Map<String, VerifiedUser> cachedFilterChecks = new ConcurrentHashMap<>();
+  private final AtomicBoolean logsDisabled = new AtomicBoolean(false);
 
   private final Path dataDirectory;
   private final File configFile;
@@ -107,15 +115,14 @@ public class LimboFilter {
   private final PacketFactory packetFactory;
   private final Level initialLogLevel;
 
-  private Limbo filterServer;
-  private VirtualWorld filterWorld;
+  private volatile Limbo filterServer;
+  private volatile VirtualWorld filterWorld;
   private ScheduledTask refreshCaptchaTask;
   private ScheduledTask purgeCacheTask;
   private ScheduledTask logEnablerTask;
-  private CaptchaGenerator generator;
-  private CachedPackets packets;
-  private boolean logsDisabled;
-  private TcpListener tcpListener;
+  private volatile CaptchaGenerator generator;
+  private volatile CachedPackets packets;
+  private volatile TcpListener tcpListener;
 
   @Inject
   public LimboFilter(Logger logger, ProxyServer server, Metrics.Factory metricsFactory, @DataDirectory Path dataDirectory) {
@@ -135,7 +142,6 @@ public class LimboFilter {
   @Subscribe
   public void onProxyInitialization(ProxyInitializeEvent event) {
     Settings.IMP.setLogger(LOGGER);
-
     this.reload();
 
     Metrics metrics = this.metricsFactory.make(this, 13699);
@@ -148,309 +154,320 @@ public class LimboFilter {
         new SimplePie("has_backplate",
             () -> String.valueOf(!main.CAPTCHA_GENERATOR.BACKPLATE_PATHS.isEmpty() && !main.CAPTCHA_GENERATOR.BACKPLATE_PATHS.get(0).isEmpty()))
     );
-    metrics.addCustomChart(new SingleLineChart("pings", () -> Math.toIntExact(this.statistics.getPings()))); // Total pings
+    metrics.addCustomChart(new SingleLineChart("pings", () -> Math.toIntExact(this.statistics.getPings())));
     metrics.addCustomChart(new SingleLineChart("connections", () -> Math.toIntExact(this.statistics.getConnections())));
 
-    if (!UpdatesChecker.checkVersionByURL("https://raw.githubusercontent.com/Elytrium/LimboFilter/master/VERSION", Settings.IMP.VERSION)) {
-      LOGGER.error("****************************************");
-      LOGGER.warn("The new LimboFilter update was found, please update.");
-      LOGGER.error("https://github.com/Elytrium/LimboFilter/releases/");
-      LOGGER.error("****************************************");
-    }
-
-    // Not letting VelocityConsole to inherit root logger since we can disable it
     org.apache.logging.log4j.Logger consoleLogger = LogManager.getLogger(VelocityConsole.class);
     Configurator.setLevel(consoleLogger.getName(), consoleLogger.getLevel());
   }
 
   public void reload() {
-    Settings.IMP.reload(this.configFile, Settings.IMP.PREFIX);
+    synchronized (this.reloadLock) {
+      Settings.IMP.reload(this.configFile, Settings.IMP.PREFIX);
 
-    ComponentSerializer<Component, Component, String> serializer = Settings.IMP.SERIALIZER.getSerializer();
-    if (serializer == null) {
-      LOGGER.warn("The specified serializer could not be founded, using default. (LEGACY_AMPERSAND)");
-      setSerializer(new Serializer(Objects.requireNonNull(Serializers.LEGACY_AMPERSAND.getSerializer())));
-    } else {
-      setSerializer(new Serializer(serializer));
-    }
-
-    long captchaGeneratorRamConsumed = (long) MapData.MAP_SIZE * Settings.IMP.MAIN.CAPTCHA_GENERATOR.IMAGES_COUNT;
-
-    if (Settings.IMP.MAIN.FRAMED_CAPTCHA.FRAMED_CAPTCHA_ENABLED) {
-      captchaGeneratorRamConsumed *= (long) Settings.IMP.MAIN.FRAMED_CAPTCHA.WIDTH * Settings.IMP.MAIN.FRAMED_CAPTCHA.HEIGHT;
-    }
-
-    if (Settings.IMP.MAIN.CAPTCHA_GENERATOR.PREPARE_CAPTCHA_PACKETS) {
-      captchaGeneratorRamConsumed *= ProtocolVersion.values().length / 2f;
-    } else {
-      captchaGeneratorRamConsumed *= MapPalette.MapVersion.values().length;
-    }
-
-    double captchaGeneratorRamGigabytesConsumed = captchaGeneratorRamConsumed / 1024.0 / 1024.0 / 1024.0;
-
-    String ramWarning = String.format("Current captcha generator settings will consume %.2fGB RAM normally and %.2fGB RAM on reloads",
-        captchaGeneratorRamGigabytesConsumed, captchaGeneratorRamGigabytesConsumed * 2);
-
-    if (captchaGeneratorRamConsumed > Runtime.getRuntime().maxMemory() * 2 / 3) {
-      LOGGER.warn(ramWarning);
-      LOGGER.warn("Modify the config to decrease RAM consumption");
-    } else {
-      LOGGER.info(ramWarning);
-      LOGGER.info("Modify the config to decrease RAM consumption");
-    }
-
-    BotFilterSessionHandler.setFallingCheckTotalTime(Settings.IMP.MAIN.FALLING_CHECK_TICKS * 50L); // One tick == 50 millis
-
-    this.statistics.restartUpdateTasks(this, this.server.getScheduler());
-
-    if (this.refreshCaptchaTask != null) {
-      this.refreshCaptchaTask.cancel();
-    }
-
-    if (this.generator != null) {
-      this.generator.shutdown();
-    }
-
-    this.generator = new CaptchaGenerator(this);
-    this.generator.initializeGenerator();
-
-    this.refreshCaptchaTask = this.server.getScheduler()
-        .buildTask(this, this.generator::generateImages)
-        .repeat(Settings.IMP.MAIN.CAPTCHA_REGENERATE_RATE, TimeUnit.SECONDS)
-        .schedule();
-
-    this.cachedFilterChecks.clear();
-
-    Settings.IMP.MAIN.WHITELISTED_PLAYERS.forEach(player -> {
-      try {
-        this.cachedFilterChecks.put(player.USERNAME, new CachedUser(InetAddress.getByName(player.IP), Long.MAX_VALUE));
-      } catch (UnknownHostException e) {
-        throw new IllegalArgumentException(e);
-      }
-    });
-
-    Settings.MAIN.COORDS captchaCoords = Settings.IMP.MAIN.COORDS;
-    this.filterWorld = this.limboFactory.createVirtualWorld(
-        Settings.IMP.MAIN.BOTFILTER_DIMENSION,
-        captchaCoords.CAPTCHA_X, captchaCoords.CAPTCHA_Y, captchaCoords.CAPTCHA_Z,
-        (float) captchaCoords.CAPTCHA_YAW, (float) captchaCoords.CAPTCHA_PITCH
-    );
-
-    // Make LimboAPI preload parent to captcha chunks to ensure that Sodium can properly render captcha.
-    if (Settings.IMP.MAIN.FRAMED_CAPTCHA.FRAMED_CAPTCHA_ENABLED) {
-      Settings.MAIN.FRAMED_CAPTCHA settings = Settings.IMP.MAIN.FRAMED_CAPTCHA;
-      for (int x = 0; x < settings.WIDTH; x++) {
-        this.filterWorld.getChunkOrNew(settings.COORDS.X + x, settings.COORDS.Z);
+      ComponentSerializer<Component, Component, String> serializer = Settings.IMP.SERIALIZER.getSerializer();
+      if (serializer == null) {
+        LOGGER.warn("Указанный сериализатор не найден, используется LEGACY_AMPERSAND по умолчанию.");
+        setSerializer(new Serializer(Objects.requireNonNull(Serializers.LEGACY_AMPERSAND.getSerializer())));
+      } else {
+        setSerializer(new Serializer(serializer));
       }
 
-      for (int x = -1; x <= 1; x++) {
-        for (int z = -1; z <= 1; z++) {
-          this.filterWorld.getChunkOrNew(
-              (int) captchaCoords.CAPTCHA_X + (x * 16),
-              (int) captchaCoords.CAPTCHA_Z + (z * 16)
-          );
+      this.logEstimatedMemoryUsage();
+
+      BotFilterSessionHandler.configureFallingCheck(Settings.IMP.MAIN.FALLING_CHECK_TICKS);
+      this.statistics.restartUpdateTasks(this, this.server.getScheduler());
+
+      if (this.refreshCaptchaTask != null) {
+        this.refreshCaptchaTask.cancel();
+      }
+
+      CaptchaGenerator previousGenerator = this.generator;
+      if (previousGenerator != null) {
+        previousGenerator.shutdown();
+      }
+
+      CaptchaGenerator nextGenerator = new CaptchaGenerator(this);
+      nextGenerator.initializeGenerator();
+      this.generator = nextGenerator;
+
+      long regenerateSeconds = Math.max(10L, Settings.IMP.MAIN.CAPTCHA_REGENERATE_RATE);
+      this.refreshCaptchaTask = this.server.getScheduler()
+          .buildTask(this, nextGenerator::generateImages)
+          .repeat(regenerateSeconds, TimeUnit.SECONDS)
+          .schedule();
+
+      this.cachedFilterChecks.clear();
+      Settings.IMP.MAIN.WHITELISTED_PLAYERS.forEach(player -> {
+        try {
+          InetAddress whitelistedIp = InetAddress.getByName(player.IP);
+          this.cachedFilterChecks.put(player.USERNAME.toLowerCase(Locale.ROOT), VerifiedUser.fromAddress(whitelistedIp, Long.MAX_VALUE));
+        } catch (UnknownHostException e) {
+          throw new IllegalArgumentException(e);
+        }
+      });
+
+      Settings.MAIN.COORDS captchaCoords = Settings.IMP.MAIN.COORDS;
+      VirtualWorld nextWorld = this.limboFactory.createVirtualWorld(
+          Settings.IMP.MAIN.BOTFILTER_DIMENSION,
+          captchaCoords.CAPTCHA_X, captchaCoords.CAPTCHA_Y, captchaCoords.CAPTCHA_Z,
+          (float) captchaCoords.CAPTCHA_YAW, (float) captchaCoords.CAPTCHA_PITCH
+      );
+
+      if (Settings.IMP.MAIN.FRAMED_CAPTCHA.FRAMED_CAPTCHA_ENABLED) {
+        Settings.MAIN.FRAMED_CAPTCHA settings = Settings.IMP.MAIN.FRAMED_CAPTCHA;
+        for (int x = 0; x < settings.WIDTH; x++) {
+          nextWorld.getChunkOrNew(settings.COORDS.X + x, settings.COORDS.Z);
+        }
+        for (int x = -1; x <= 1; x++) {
+          for (int z = -1; z <= 1; z++) {
+            nextWorld.getChunkOrNew((int) captchaCoords.CAPTCHA_X + (x * 16), (int) captchaCoords.CAPTCHA_Z + (z * 16));
+          }
         }
       }
-    }
 
-    if (Settings.IMP.MAIN.LOAD_WORLD) {
-      try {
-        Path path = this.dataDirectory.resolve(Settings.IMP.MAIN.WORLD_FILE_PATH);
-        WorldFile file = this.limboFactory.openWorldFile(Settings.IMP.MAIN.WORLD_FILE_TYPE, path);
-
-        Settings.MAIN.WORLD_COORDS coords = Settings.IMP.MAIN.WORLD_COORDS;
-        file.toWorld(this.limboFactory, this.filterWorld, coords.X, coords.Y, coords.Z, Settings.IMP.MAIN.WORLD_LIGHT_LEVEL);
-      } catch (IOException e) {
-        throw new IllegalArgumentException(e);
+      if (Settings.IMP.MAIN.LOAD_WORLD) {
+        try {
+          Path path = this.dataDirectory.resolve(Settings.IMP.MAIN.WORLD_FILE_PATH);
+          WorldFile file = this.limboFactory.openWorldFile(Settings.IMP.MAIN.WORLD_FILE_TYPE, path);
+          Settings.MAIN.WORLD_COORDS coords = Settings.IMP.MAIN.WORLD_COORDS;
+          file.toWorld(this.limboFactory, nextWorld, coords.X, coords.Y, coords.Z, Settings.IMP.MAIN.WORLD_LIGHT_LEVEL);
+        } catch (IOException e) {
+          throw new IllegalArgumentException(e);
+        }
       }
-    }
 
-    if (Settings.IMP.MAIN.WORLD_OVERRIDE_BLOCK_LIGHT_LEVEL) {
-      this.filterWorld.fillBlockLight(Settings.IMP.MAIN.WORLD_LIGHT_LEVEL);
-    }
-
-    if (this.filterServer != null) {
-      this.filterServer.dispose();
-    }
-
-    this.filterServer = this.limboFactory.createLimbo(this.filterWorld)
-        .setName("LimboFilter")
-        .setReadTimeout(Settings.IMP.MAIN.MAX_PING)
-        .setWorldTime(Settings.IMP.MAIN.WORLD_TICKS)
-        .setGameMode(Settings.IMP.MAIN.GAME_MODE)
-        .setShouldRespawn(false)
-        .setShouldUpdateTags(false)
-        .registerPacket(PacketDirection.SERVERBOUND, Interact.class, Interact::new, new PacketMapping[]{
-            new PacketMapping(0x02, ProtocolVersion.MINIMUM_VERSION, false),
-            new PacketMapping(0x0A, ProtocolVersion.MINECRAFT_1_9, false),
-            new PacketMapping(0x0B, ProtocolVersion.MINECRAFT_1_12, false),
-            new PacketMapping(0x0A, ProtocolVersion.MINECRAFT_1_12_1, false),
-            new PacketMapping(0x0D, ProtocolVersion.MINECRAFT_1_13, false),
-            new PacketMapping(0x0E, ProtocolVersion.MINECRAFT_1_14, false),
-            new PacketMapping(0x0D, ProtocolVersion.MINECRAFT_1_17, false),
-            new PacketMapping(0x0F, ProtocolVersion.MINECRAFT_1_19, false),
-            new PacketMapping(0x10, ProtocolVersion.MINECRAFT_1_19_1, false),
-            new PacketMapping(0x0F, ProtocolVersion.MINECRAFT_1_19_3, false),
-            new PacketMapping(0x10, ProtocolVersion.MINECRAFT_1_19_4, false),
-            new PacketMapping(0x12, ProtocolVersion.MINECRAFT_1_20_2, false),
-            new PacketMapping(0x13, ProtocolVersion.MINECRAFT_1_20_3, false),
-            new PacketMapping(0x16, ProtocolVersion.MINECRAFT_1_20_5, false),
-            new PacketMapping(0x18, ProtocolVersion.MINECRAFT_1_21_2, false),
-            new PacketMapping(0x19, ProtocolVersion.MINECRAFT_1_21_6, false),
-            new PacketMapping(0x1A, ProtocolVersion.MINECRAFT_26_1, false),
-        })
-        .registerPacket(PacketDirection.CLIENTBOUND, SetEntityMetadata.class, null, new PacketMapping[]{
-            new PacketMapping(0x1C, ProtocolVersion.MINIMUM_VERSION, true),
-            new PacketMapping(0x39, ProtocolVersion.MINECRAFT_1_9, true),
-            new PacketMapping(0x3B, ProtocolVersion.MINECRAFT_1_12, true),
-            new PacketMapping(0x3C, ProtocolVersion.MINECRAFT_1_12_1, true),
-            new PacketMapping(0x3F, ProtocolVersion.MINECRAFT_1_13, true),
-            new PacketMapping(0x43, ProtocolVersion.MINECRAFT_1_14, true),
-            new PacketMapping(0x44, ProtocolVersion.MINECRAFT_1_15, true),
-            new PacketMapping(0x4D, ProtocolVersion.MINECRAFT_1_17, true),
-            new PacketMapping(0x50, ProtocolVersion.MINECRAFT_1_19_1, true),
-            new PacketMapping(0x4E, ProtocolVersion.MINECRAFT_1_19_3, true),
-            new PacketMapping(0x52, ProtocolVersion.MINECRAFT_1_19_4, true),
-            new PacketMapping(0x54, ProtocolVersion.MINECRAFT_1_20_2, true),
-            new PacketMapping(0x56, ProtocolVersion.MINECRAFT_1_20_3, true),
-            new PacketMapping(0x58, ProtocolVersion.MINECRAFT_1_20_5, true),
-            new PacketMapping(0x5D, ProtocolVersion.MINECRAFT_1_21_2, true),
-            new PacketMapping(0x5C, ProtocolVersion.MINECRAFT_1_21_5, true),
-            new PacketMapping(0x61, ProtocolVersion.MINECRAFT_1_21_9, true),
-            new PacketMapping(0x63, ProtocolVersion.MINECRAFT_26_1, true),
-            new PacketMapping(0x65, ProtocolVersion.MINECRAFT_26_3, true),
-        })
-        .registerPacket(PacketDirection.CLIENTBOUND, SpawnEntity.class, null, new PacketMapping[]{
-            new PacketMapping(0x0E, ProtocolVersion.MINIMUM_VERSION, true),
-            new PacketMapping(0x00, ProtocolVersion.MINECRAFT_1_9, true),
-            new PacketMapping(0x01, ProtocolVersion.MINECRAFT_1_19_4, true),
-        });
-
-    CachedPackets cachedPackets = new CachedPackets();
-    cachedPackets.createPackets(this.limboFactory, this.packetFactory);
-
-    CachedPackets previousCachedPackets = this.packets;
-    this.packets = cachedPackets;
-
-    if (previousCachedPackets != null) {
-      previousCachedPackets.dispose();
-    }
-
-    CommandManager manager = this.server.getCommandManager();
-    manager.unregister("limbofilter");
-    manager.unregister("sendfilter");
-
-    manager.register("limbofilter", new LimboFilterCommand(this), "lf", "botfilter", "bf", "lfilter");
-    manager.register("sendfilter", new SendFilterCommand(this));
-
-    this.server.getEventManager().unregisterListeners(this);
-    this.server.getEventManager().register(this, new FilterListener(this));
-
-    if (this.tcpListener != null) {
-      this.tcpListener.stop();
-      this.tcpListener = null;
-    }
-
-    if (Settings.IMP.MAIN.TCP_LISTENER.PROXY_DETECTOR_ENABLED) {
-      try {
-        LOGGER.info("Initializing TCP Listener");
-        this.tcpListener = new TcpListener(this);
-        this.tcpListener.start();
-      } catch (PcapException e) {
-        new Exception("Got exception when starting TCP listener. Disable it if you are unsure what does it does.", e).printStackTrace();
+      if (Settings.IMP.MAIN.WORLD_OVERRIDE_BLOCK_LIGHT_LEVEL) {
+        nextWorld.fillBlockLight(Settings.IMP.MAIN.WORLD_LIGHT_LEVEL);
       }
+
+      this.filterWorld = nextWorld;
+
+      Limbo previousLimbo = this.filterServer;
+      CachedPackets cachedPackets = new CachedPackets();
+      try {
+        this.filterServer = this.limboFactory.createLimbo(nextWorld)
+            .setName("NoxFilter")
+            .setReadTimeout(Settings.IMP.MAIN.MAX_PING)
+            .setWorldTime(Settings.IMP.MAIN.WORLD_TICKS)
+            .setGameMode(Settings.IMP.MAIN.GAME_MODE)
+            .setShouldRespawn(false)
+            .setShouldUpdateTags(false)
+            .registerPacket(PacketDirection.SERVERBOUND, Interact.class, Interact::new, new PacketMapping[]{
+                new PacketMapping(0x02, ProtocolVersion.MINIMUM_VERSION, false),
+                new PacketMapping(0x0A, ProtocolVersion.MINECRAFT_1_9, false),
+                new PacketMapping(0x0B, ProtocolVersion.MINECRAFT_1_12, false),
+                new PacketMapping(0x0A, ProtocolVersion.MINECRAFT_1_12_1, false),
+                new PacketMapping(0x0D, ProtocolVersion.MINECRAFT_1_13, false),
+                new PacketMapping(0x0E, ProtocolVersion.MINECRAFT_1_14, false),
+                new PacketMapping(0x0D, ProtocolVersion.MINECRAFT_1_17, false),
+                new PacketMapping(0x0F, ProtocolVersion.MINECRAFT_1_19, false),
+                new PacketMapping(0x10, ProtocolVersion.MINECRAFT_1_19_1, false),
+                new PacketMapping(0x0F, ProtocolVersion.MINECRAFT_1_19_3, false),
+                new PacketMapping(0x10, ProtocolVersion.MINECRAFT_1_19_4, false),
+                new PacketMapping(0x12, ProtocolVersion.MINECRAFT_1_20_2, false),
+                new PacketMapping(0x13, ProtocolVersion.MINECRAFT_1_20_3, false),
+                new PacketMapping(0x16, ProtocolVersion.MINECRAFT_1_20_5, false),
+                new PacketMapping(0x18, ProtocolVersion.MINECRAFT_1_21_2, false),
+                new PacketMapping(0x19, ProtocolVersion.MINECRAFT_1_21_6, false),
+                new PacketMapping(0x1A, ProtocolVersion.MINECRAFT_26_1, false),
+            })
+            .registerPacket(PacketDirection.CLIENTBOUND, SetEntityMetadata.class, null, new PacketMapping[]{
+                new PacketMapping(0x1C, ProtocolVersion.MINIMUM_VERSION, true),
+                new PacketMapping(0x39, ProtocolVersion.MINECRAFT_1_9, true),
+                new PacketMapping(0x3B, ProtocolVersion.MINECRAFT_1_12, true),
+                new PacketMapping(0x3C, ProtocolVersion.MINECRAFT_1_12_1, true),
+                new PacketMapping(0x3F, ProtocolVersion.MINECRAFT_1_13, true),
+                new PacketMapping(0x43, ProtocolVersion.MINECRAFT_1_14, true),
+                new PacketMapping(0x44, ProtocolVersion.MINECRAFT_1_15, true),
+                new PacketMapping(0x4D, ProtocolVersion.MINECRAFT_1_17, true),
+                new PacketMapping(0x50, ProtocolVersion.MINECRAFT_1_19_1, true),
+                new PacketMapping(0x4E, ProtocolVersion.MINECRAFT_1_19_3, true),
+                new PacketMapping(0x52, ProtocolVersion.MINECRAFT_1_19_4, true),
+                new PacketMapping(0x54, ProtocolVersion.MINECRAFT_1_20_2, true),
+                new PacketMapping(0x56, ProtocolVersion.MINECRAFT_1_20_3, true),
+                new PacketMapping(0x58, ProtocolVersion.MINECRAFT_1_20_5, true),
+                new PacketMapping(0x5D, ProtocolVersion.MINECRAFT_1_21_2, true),
+                new PacketMapping(0x5C, ProtocolVersion.MINECRAFT_1_21_5, true),
+                new PacketMapping(0x61, ProtocolVersion.MINECRAFT_1_21_9, true),
+                new PacketMapping(0x63, ProtocolVersion.MINECRAFT_26_1, true),
+                new PacketMapping(0x65, ProtocolVersion.MINECRAFT_26_3, true),
+            })
+            .registerPacket(PacketDirection.CLIENTBOUND, SpawnEntity.class, null, new PacketMapping[]{
+                new PacketMapping(0x0E, ProtocolVersion.MINIMUM_VERSION, true),
+                new PacketMapping(0x00, ProtocolVersion.MINECRAFT_1_9, true),
+                new PacketMapping(0x01, ProtocolVersion.MINECRAFT_1_19_4, true),
+            });
+
+        cachedPackets.createPackets(this.limboFactory, this.packetFactory);
+      } finally {
+        this.limboFactory.releasePreparedPacketThread(Thread.currentThread());
+      }
+
+      if (previousLimbo != null) {
+        previousLimbo.dispose();
+      }
+
+      CachedPackets previousCachedPackets = this.packets;
+      this.packets = cachedPackets;
+      if (previousCachedPackets != null) {
+        previousCachedPackets.dispose();
+      }
+
+      CommandManager manager = this.server.getCommandManager();
+      manager.unregister("noxfilter");
+      manager.unregister("limbofilter");
+      manager.unregister("sendfilter");
+
+      manager.register("noxfilter", new LimboFilterCommand(this), "nf", "limbofilter", "lf", "botfilter", "bf", "lfilter");
+      manager.register("sendfilter", new SendFilterCommand(this));
+
+      this.server.getEventManager().unregisterListeners(this);
+      this.server.getEventManager().register(this, new FilterListener(this));
+
+      if (this.tcpListener != null) {
+        this.tcpListener.stop();
+        this.tcpListener = null;
+      }
+
+      if (Settings.IMP.MAIN.TCP_LISTENER.PROXY_DETECTOR_ENABLED) {
+        try {
+          LOGGER.info("Инициализация L4 TCP-детектора прокси...");
+          TcpListener nextTcpListener = new TcpListener(this);
+          nextTcpListener.start();
+          this.tcpListener = nextTcpListener;
+        } catch (PcapException e) {
+          LOGGER.error("Не удалось запустить TCP listener. Отключите proxy-detector-enabled, если не используете libpcap.", e);
+        }
+      }
+
+      if (this.purgeCacheTask != null) {
+        this.purgeCacheTask.cancel();
+      }
+      long purgeInterval = Math.max(1000L, Settings.IMP.MAIN.PURGE_CACHE_MILLIS);
+      this.purgeCacheTask = this.server.getScheduler()
+          .buildTask(this, this::purgeExpiredCache)
+          .delay(purgeInterval, TimeUnit.MILLISECONDS)
+          .repeat(purgeInterval, TimeUnit.MILLISECONDS)
+          .schedule();
+
+      if (this.logEnablerTask != null) {
+        this.logEnablerTask.cancel();
+      }
+      long logRefreshRate = Math.max(250L, Settings.IMP.MAIN.LOG_ENABLER_CHECK_REFRESH_RATE);
+      this.logEnablerTask = this.server.getScheduler()
+          .buildTask(this, this::checkLoggerToEnable)
+          .delay(logRefreshRate, TimeUnit.MILLISECONDS)
+          .repeat(logRefreshRate, TimeUnit.MILLISECONDS)
+          .schedule();
+    }
+  }
+
+  private void logEstimatedMemoryUsage() {
+    int imagesCount = Math.max(1, Settings.IMP.MAIN.CAPTCHA_GENERATOR.IMAGES_COUNT);
+    long tilesPerCaptcha = 1L;
+    if (Settings.IMP.MAIN.FRAMED_CAPTCHA.FRAMED_CAPTCHA_ENABLED) {
+      tilesPerCaptcha = (long) Settings.IMP.MAIN.FRAMED_CAPTCHA.WIDTH * Settings.IMP.MAIN.FRAMED_CAPTCHA.HEIGHT;
     }
 
-    if (this.purgeCacheTask != null) {
-      this.purgeCacheTask.cancel();
+    ProtocolVersion minVer = this.limboFactory.getPrepareMinVersion();
+    ProtocolVersion maxVer = this.limboFactory.getPrepareMaxVersion();
+    long activeProtocolCount = Math.max(1, maxVer.ordinal() - minVer.ordinal() + 1);
+
+    long estimatedBytes;
+    if (Settings.IMP.MAIN.CAPTCHA_GENERATOR.PREPARE_CAPTCHA_PACKETS) {
+      estimatedBytes = imagesCount * tilesPerCaptcha * activeProtocolCount * ESTIMATED_COMPRESSED_MAP_BYTES;
+    } else {
+      estimatedBytes = imagesCount * tilesPerCaptcha * MapData.MAP_SIZE * MapPalette.MapVersion.values().length;
     }
 
-    this.purgeCacheTask = this.server.getScheduler()
-        .buildTask(this, () -> this.checkCache(this.cachedFilterChecks))
-        .delay(Settings.IMP.MAIN.PURGE_CACHE_MILLIS, TimeUnit.MILLISECONDS)
-        .repeat(Settings.IMP.MAIN.PURGE_CACHE_MILLIS, TimeUnit.MILLISECONDS)
-        .schedule();
+    double megabytes = estimatedBytes / (1024.0 * 1024.0);
+    LOGGER.info(String.format(Locale.ROOT, "Оценка потребления RAM пулом капчи: ~%.1f МБ (in-place обновление без пиков x2).", megabytes));
+  }
 
-    if (this.logEnablerTask != null) {
-      this.logEnablerTask.cancel();
-    }
-
-    this.logEnablerTask = this.server.getScheduler()
-        .buildTask(this, this::checkLoggerToEnable)
-        .delay(Settings.IMP.MAIN.LOG_ENABLER_CHECK_REFRESH_RATE, TimeUnit.MILLISECONDS)
-        .repeat(Settings.IMP.MAIN.LOG_ENABLER_CHECK_REFRESH_RATE, TimeUnit.MILLISECONDS)
+  public void scheduleDelayedRelease(Collection<CaptchaHolder> holders) {
+    this.server.getScheduler()
+        .buildTask(this, () -> holders.forEach(CaptchaHolder::release))
+        .delay(2, TimeUnit.SECONDS)
         .schedule();
   }
 
   public void cacheFilterUser(Player player) {
-    String username = player.getUsername();
-    this.cachedFilterChecks.remove(username);
-    this.cachedFilterChecks.put(
-        username,
-        new CachedUser(player.getRemoteAddress().getAddress(), System.currentTimeMillis() + Settings.IMP.MAIN.PURGE_CACHE_MILLIS)
-    );
+    if (player.getRemoteAddress() == null || player.getRemoteAddress().getAddress() == null) {
+      return;
+    }
+    String key = player.getUsername().toLowerCase(Locale.ROOT);
+    int maxUsers = Math.max(1000, Settings.IMP.MAIN.MAX_CACHED_USERS);
+    if (this.cachedFilterChecks.size() >= maxUsers && !this.cachedFilterChecks.containsKey(key)) {
+      this.purgeExpiredCache();
+      if (this.cachedFilterChecks.size() >= maxUsers) {
+        return;
+      }
+    }
+    long expireAt = System.currentTimeMillis() + Settings.IMP.MAIN.PURGE_CACHE_MILLIS;
+    this.cachedFilterChecks.put(key, VerifiedUser.fromAddress(player.getRemoteAddress().getAddress(), expireAt));
   }
 
   public void resetCacheForFilterUser(Player player) {
-    this.cachedFilterChecks.remove(player.getUsername());
+    this.cachedFilterChecks.remove(player.getUsername().toLowerCase(Locale.ROOT));
   }
 
   public boolean shouldCheck(Player player) {
     if (!this.checkCpsLimit(Settings.IMP.MAIN.FILTER_AUTO_TOGGLE.ALL_BYPASS)) {
       return false;
     }
-
     if (player.isOnlineMode() && !this.checkCpsLimit(Settings.IMP.MAIN.FILTER_AUTO_TOGGLE.ONLINE_MODE_BYPASS)) {
       return false;
     }
-
     if (player.getRemoteAddress().getPort() == 0 && !this.checkCpsLimit(Settings.IMP.MAIN.FILTER_AUTO_TOGGLE.GEYSER_BYPASS)) {
       return false;
     }
-
     return this.shouldCheck(player.getUsername(), player.getRemoteAddress().getAddress());
   }
 
   public boolean shouldCheck(String nickname, InetAddress ip) {
-    if (this.cachedFilterChecks.containsKey(nickname)) {
-      return !ip.equals(this.cachedFilterChecks.get(nickname).getInetAddress());
-    } else {
+    if (nickname == null || ip == null) {
       return true;
     }
+    VerifiedUser cached = this.cachedFilterChecks.get(nickname.toLowerCase(Locale.ROOT));
+    if (cached == null) {
+      return true;
+    }
+    if (cached.expireAt() <= System.currentTimeMillis()) {
+      return true;
+    }
+    return !cached.matchesAddress(ip);
   }
 
   public void sendToFilterServer(Player player) {
     try {
-      if (this.tcpListener != null) {
-        this.tcpListener.registerAddress(player.getRemoteAddress().getAddress());
+      TcpListener currentTcpListener = this.tcpListener;
+      if (currentTcpListener != null && player.getRemoteAddress() != null) {
+        currentTcpListener.registerAddress(player.getRemoteAddress().getAddress());
       }
 
       this.checkLoggerToDisable();
       this.filterServer.spawnPlayer(player, new BotFilterSessionHandler(player, this));
     } catch (Throwable t) {
-      t.printStackTrace();
+      LOGGER.error("Ошибка при отправке игрока {} на лимбо-фильтр", player.getUsername(), t);
     }
   }
 
-  private void checkCache(Map<String, CachedUser> userMap) {
-    userMap.entrySet().stream()
-        .filter(user -> user.getValue().getCheckTime() <= System.currentTimeMillis())
-        .map(Map.Entry::getKey)
-        .forEach(userMap::remove);
+  private void purgeExpiredCache() {
+    long now = System.currentTimeMillis();
+    this.cachedFilterChecks.values().removeIf(user -> user.expireAt() <= now);
   }
 
   private void checkLoggerToEnable() {
-    if (this.logsDisabled && !this.checkLoggerCps()) {
-      this.logsDisabled = false;
+    if (!this.checkLoggerCps() && this.logsDisabled.compareAndSet(true, false)) {
       this.setLoggerLevel(this.initialLogLevel);
-      LOGGER.warn("Re-enabling logger after attack. (see disable-log setting)");
+      LOGGER.warn("Логирование восстановлено после завершения атаки (disable-log).");
     }
   }
 
   private void checkLoggerToDisable() {
-    if (!this.logsDisabled && this.checkLoggerCps()) {
-      this.logsDisabled = true;
-      LOGGER.warn("Disabling logger during attack. (see disable-log setting)");
+    if (this.checkLoggerCps() && this.logsDisabled.compareAndSet(false, true)) {
+      LOGGER.warn("Логирование временно отключено на время бот-атаки (disable-log).");
       this.setLoggerLevel(Level.OFF);
     }
   }
@@ -465,33 +482,23 @@ public class LimboFilter {
   }
 
   public boolean checkCpsLimit(int limit) {
-    if (limit != -1) {
-      return limit <= this.statistics.getConnections();
-    } else {
-      return false;
-    }
+    return limit != -1 && limit <= this.statistics.getConnections();
   }
 
   public boolean checkPpsLimit(int limit) {
-    if (limit != -1) {
-      return limit <= this.statistics.getPings();
-    } else {
-      return false;
-    }
+    return limit != -1 && limit <= this.statistics.getPings();
   }
 
   public File getFile(String filename) {
     File dataDirectoryFile = this.dataDirectory.resolve(filename).toFile();
     if (dataDirectoryFile.exists()) {
       return dataDirectoryFile;
-    } else {
-      File rootFile = new File(filename);
-      if (rootFile.exists()) {
-        return rootFile;
-      } else {
-        throw new IOError(new FileNotFoundException("File \"" + filename + "\" cannot be founded!"));
-      }
     }
+    File rootFile = new File(filename);
+    if (rootFile.exists()) {
+      return rootFile;
+    }
+    throw new IOError(new FileNotFoundException("File \"" + filename + "\" cannot be found!"));
   }
 
   public ProxyServer getServer() {
@@ -519,7 +526,8 @@ public class LimboFilter {
   }
 
   public CaptchaHolder getNextCaptcha() {
-    return this.generator.getNextCaptcha();
+    CaptchaGenerator currentGenerator = this.generator;
+    return currentGenerator == null ? null : currentGenerator.getNextCaptcha();
   }
 
   public VirtualWorld getFilterWorld() {
@@ -542,22 +550,50 @@ public class LimboFilter {
     return SERIALIZER;
   }
 
-  private static class CachedUser {
+  private static final class VerifiedUser {
 
-    private final InetAddress inetAddress;
-    private final long checkTime;
+    private final long ipHigh;
+    private final long ipLow;
+    private final long expireAt;
 
-    public CachedUser(InetAddress inetAddress, long checkTime) {
-      this.inetAddress = inetAddress;
-      this.checkTime = checkTime;
+    private VerifiedUser(long ipHigh, long ipLow, long expireAt) {
+      this.ipHigh = ipHigh;
+      this.ipLow = ipLow;
+      this.expireAt = expireAt;
     }
 
-    public InetAddress getInetAddress() {
-      return this.inetAddress;
+    private static VerifiedUser fromAddress(InetAddress address, long expireAt) {
+      byte[] raw = address.getAddress();
+      if (raw.length == 4) {
+        long low = ((raw[0] & 0xFFL) << 24) | ((raw[1] & 0xFFL) << 16) | ((raw[2] & 0xFFL) << 8) | (raw[3] & 0xFFL);
+        return new VerifiedUser(IPV4_HIGH_MARKER, low, expireAt);
+      }
+      long high = 0L;
+      long low = 0L;
+      for (int i = 0; i < 8; i++) {
+        high = (high << 8) | (raw[i] & 0xFFL);
+        low = (low << 8) | (raw[i + 8] & 0xFFL);
+      }
+      return new VerifiedUser(high, low, expireAt);
     }
 
-    public long getCheckTime() {
-      return this.checkTime;
+    private boolean matchesAddress(InetAddress address) {
+      byte[] raw = address.getAddress();
+      if (raw.length == 4) {
+        long low = ((raw[0] & 0xFFL) << 24) | ((raw[1] & 0xFFL) << 16) | ((raw[2] & 0xFFL) << 8) | (raw[3] & 0xFFL);
+        return this.ipHigh == IPV4_HIGH_MARKER && this.ipLow == low;
+      }
+      long high = 0L;
+      long low = 0L;
+      for (int i = 0; i < 8; i++) {
+        high = (high << 8) | (raw[i] & 0xFFL);
+        low = (low << 8) | (raw[i + 8] & 0xFFL);
+      }
+      return this.ipHigh == high && this.ipLow == low;
+    }
+
+    private long expireAt() {
+      return this.expireAt;
     }
   }
 }

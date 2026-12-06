@@ -19,45 +19,56 @@ package net.elytrium.limbofilter.captcha;
 
 import com.velocitypowered.api.network.ProtocolVersion;
 import com.velocitypowered.proxy.protocol.MinecraftPacket;
+import net.elytrium.limboapi.api.player.LimboPlayer;
 import net.elytrium.limboapi.api.protocol.PreparedPacket;
+import net.elytrium.limboapi.api.protocol.packets.data.MapPalette;
 
-public class CaptchaHolder {
+public final class CaptchaHolder {
 
   private final String answer;
+  private final PreparedPacket preparedPacket;
   private final MinecraftPacket[] mapDataPackets17;
-  private final MinecraftPacket[][] mapDataPacket;
-  private final PreparedPacket[] preparedMapPacket;
-  private CaptchaHolder next;
+  private final MinecraftPacket[][] palettePackets;
 
-  public CaptchaHolder(CaptchaHolder another) {
-    this.answer = another.answer;
-    this.mapDataPackets17 = another.mapDataPackets17;
-    this.mapDataPacket = another.mapDataPacket;
-    this.preparedMapPacket = another.preparedMapPacket;
-    this.next = another.next;
-  }
-
-  public CaptchaHolder(String answer, CaptchaHolder next, MinecraftPacket[] mapDataPackets17, MinecraftPacket[][] mapDataPacket) {
+  public CaptchaHolder(String answer, PreparedPacket preparedPacket) {
     this.answer = answer;
-    this.next = next;
-    this.mapDataPackets17 = mapDataPackets17;
-    this.mapDataPacket = mapDataPacket;
-    this.preparedMapPacket = null;
-  }
-
-  public CaptchaHolder(String answer, CaptchaHolder next, PreparedPacket... preparedMapPacket) {
-    this.answer = answer;
-    this.next = next;
+    this.preparedPacket = preparedPacket;
     this.mapDataPackets17 = null;
-    this.mapDataPacket = null;
-    this.preparedMapPacket = preparedMapPacket;
+    this.palettePackets = null;
   }
 
-  public Object[] getMapPacket(ProtocolVersion version) {
-    if (version.compareTo(ProtocolVersion.MINECRAFT_1_8) < 0) {
-      return this.mapDataPackets17 == null ? this.preparedMapPacket : this.mapDataPackets17;
-    } else {
-      return this.mapDataPacket == null ? this.preparedMapPacket : this.mapDataPacket[version.ordinal()];
+  public CaptchaHolder(String answer, MinecraftPacket[] mapDataPackets17, MinecraftPacket[][] palettePackets) {
+    this.answer = answer;
+    this.preparedPacket = null;
+    this.mapDataPackets17 = mapDataPackets17;
+    this.palettePackets = palettePackets;
+  }
+
+  public void writePackets(LimboPlayer player, ProtocolVersion version) {
+    if (this.preparedPacket != null) {
+      player.writePacket(this.preparedPacket);
+      return;
+    }
+
+    if (version.lessThan(ProtocolVersion.MINECRAFT_1_8)) {
+      if (this.mapDataPackets17 != null) {
+        for (MinecraftPacket packet : this.mapDataPackets17) {
+          player.writePacket(packet);
+        }
+      }
+      return;
+    }
+
+    if (this.palettePackets != null) {
+      MapPalette.MapVersion mapVersion = MapPalette.MapVersion.fromProtocolVersion(version);
+      if (mapVersion != null) {
+        MinecraftPacket[] packets = this.palettePackets[mapVersion.ordinal()];
+        if (packets != null) {
+          for (MinecraftPacket packet : packets) {
+            player.writePacket(packet);
+          }
+        }
+      }
     }
   }
 
@@ -65,20 +76,9 @@ public class CaptchaHolder {
     return this.answer;
   }
 
-  public CaptchaHolder getNext() {
-    return this.next;
-  }
-
-  public void setNext(CaptchaHolder next) {
-    this.next = next;
-  }
-
   public void release() {
-    this.next = null;
-    if (this.preparedMapPacket != null) {
-      for (PreparedPacket preparedPacket : this.preparedMapPacket) {
-        preparedPacket.release();
-      }
+    if (this.preparedPacket != null) {
+      this.preparedPacket.release();
     }
   }
 }

@@ -19,7 +19,10 @@ package net.elytrium.limbofilter.cache.captcha;
 
 import com.velocitypowered.api.network.ProtocolVersion;
 import com.velocitypowered.proxy.protocol.MinecraftPacket;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import net.elytrium.limboapi.api.LimboFactory;
 import net.elytrium.limboapi.api.protocol.PreparedPacket;
@@ -27,120 +30,136 @@ import net.elytrium.limboapi.api.protocol.packets.data.MapPalette;
 import net.elytrium.limbofilter.LimboFilter;
 import net.elytrium.limbofilter.Settings;
 import net.elytrium.limbofilter.captcha.CaptchaHolder;
-import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
 
 public class CachedCaptcha {
+
   private final LimboFilter plugin;
-  private final AtomicInteger threadIdCounter = new AtomicInteger(0);
-  private final ThreadLocal<Integer> threadId = ThreadLocal.withInitial(this.threadIdCounter::getAndIncrement);
-  private final CaptchaHolder[] firstHolders;
-  private final CaptchaHolder[] lastHolders;
+  private final AtomicReferenceArray<CaptchaHolder> slots;
+  private final AtomicInteger populatedCount = new AtomicInteger(0);
+  private volatile boolean disposed;
 
-  @MonotonicNonNull
-  private CaptchaHolder firstHolder;
-  @MonotonicNonNull
-  private CaptchaHolder lastHolder;
-  private ThreadLocal<CaptchaHolder> captchaIterator;
-  private boolean disposed;
-
-  public CachedCaptcha(LimboFilter plugin, int threadsCount) {
+  public CachedCaptcha(LimboFilter plugin, int capacity) {
     this.plugin = plugin;
-    this.firstHolders = new CaptchaHolder[threadsCount];
-    this.lastHolders = new CaptchaHolder[threadsCount];
+    this.slots = new AtomicReferenceArray<>(Math.max(1, capacity));
   }
 
-  public void addCaptchaPacket(String answer, MinecraftPacket[] mapDataPackets17, Function<MapPalette.MapVersion, MinecraftPacket[]> mapDataPacket) {
-    // It takes time to stop the generator thread, so we're stopping adding new packets there too.
+  public CaptchaHolder buildHolder(
+      String answer,
+      MinecraftPacket[] mapDataPackets17,
+      int tileCount,
+      BiFunction<Integer, MapPalette.MapVersion, MinecraftPacket> scratchTileBuilder,
+      Function<MapPalette.MapVersion, MinecraftPacket[]> heapTilesBuilder
+  ) {
     if (this.disposed) {
-      return;
+      return null;
     }
 
-    int threadId = this.threadId.get();
-
-    boolean isFirst = this.firstHolders[threadId] == null;
-    CaptchaHolder holder = this.getCaptchaHolder(answer, this.firstHolders[threadId], mapDataPackets17, mapDataPacket);
-    this.firstHolders[threadId] = holder;
-
-    if (isFirst) {
-      this.lastHolders[threadId] = holder;
-    }
-  }
-
-  private CaptchaHolder getCaptchaHolder(String answer, CaptchaHolder next, MinecraftPacket[] mapDataPackets17,
-                                         Function<MapPalette.MapVersion, MinecraftPacket[]> mapDataPacket) {
-    MinecraftPacket[][] mapDataPacketEnum = new MinecraftPacket[ProtocolVersion.values().length][];
     LimboFactory limboFactory = this.plugin.getLimboFactory();
     ProtocolVersion prepareMinVersion = limboFactory.getPrepareMinVersion();
     ProtocolVersion prepareMaxVersion = limboFactory.getPrepareMaxVersion();
-    for (MapPalette.MapVersion version : MapPalette.MapVersion.values()) {
-      for (ProtocolVersion mapProtocolVersion : version.getVersions()) {
-        if (prepareMinVersion.compareTo(mapProtocolVersion) <= 0 && prepareMaxVersion.compareTo(mapProtocolVersion) >= 0) {
-          MinecraftPacket[] packets = mapDataPacket.apply(version);
-          version.getVersions().forEach(protocolVersion -> mapDataPacketEnum[protocolVersion.ordinal()] = packets);
+
+    if (Settings.IMP.MAIN.CAPTCHA_GENERATOR.PREPARE_CAPTCHA_PACKETS) {
+      PreparedPacket prepared = limboFactory.createPreparedPacket();
+      for (int i = 0; i < tileCount; i++) {
+        final int tileIndex = i;
+        prepared.prepare(version -> {
+          MapPalette.MapVersion mapVersion = MapPalette.MapVersion.fromProtocolVersion(version);
+          if (mapVersion == null) {
+            mapVersion = MapPalette.MapVersion.MAXIMUM_VERSION;
+          }
+          return scratchTileBuilder.apply(tileIndex, mapVersion);
+        }, ProtocolVersion.MINECRAFT_1_8);
+      }
+      if (mapDataPackets17.length > 0) {
+        prepared.prepare(mapDataPackets17, ProtocolVersion.MINECRAFT_1_7_2, ProtocolVersion.MINECRAFT_1_7_6);
+      }
+      return new CaptchaHolder(answer, prepared.build());
+    }
+
+    MapPalette.MapVersion[] allVersions = MapPalette.MapVersion.values();
+    MinecraftPacket[][] palettePackets = new MinecraftPacket[allVersions.length][];
+    for (MapPalette.MapVersion mapVersion : allVersions) {
+      if (mapVersion == MapPalette.MapVersion.MINIMUM_VERSION) {
+        continue;
+      }
+      for (ProtocolVersion protocolVersion : mapVersion.getVersions()) {
+        if (prepareMinVersion.compareTo(protocolVersion) <= 0 && prepareMaxVersion.compareTo(protocolVersion) >= 0) {
+          palettePackets[mapVersion.ordinal()] = heapTilesBuilder.apply(mapVersion);
           break;
         }
       }
     }
-
-    if (Settings.IMP.MAIN.CAPTCHA_GENERATOR.PREPARE_CAPTCHA_PACKETS) {
-      PreparedPacket prepared = this.plugin.getLimboFactory().createPreparedPacket();
-      if (Settings.IMP.MAIN.FRAMED_CAPTCHA.FRAMED_CAPTCHA_ENABLED) {
-        for (int i = 0; i < Settings.IMP.MAIN.FRAMED_CAPTCHA.WIDTH * Settings.IMP.MAIN.FRAMED_CAPTCHA.HEIGHT; i++) {
-          final int index = i;
-          prepared.prepare(version -> mapDataPacketEnum[version.ordinal()][index], ProtocolVersion.MINECRAFT_1_8);
-        }
-      } else {
-        prepared.prepare(version -> mapDataPacketEnum[version.ordinal()][0], ProtocolVersion.MINECRAFT_1_8);
-      }
-      return new CaptchaHolder(answer, next, prepared
-          .prepare(mapDataPackets17, ProtocolVersion.MINECRAFT_1_7_2, ProtocolVersion.MINECRAFT_1_7_6)
-          .build()
-      );
-    } else {
-      return new CaptchaHolder(answer, next, mapDataPackets17, mapDataPacketEnum);
-    }
+    return new CaptchaHolder(answer, mapDataPackets17, palettePackets);
   }
 
-  public void build() {
-    int lastHolderIndex = this.firstHolders.length - 1;
-    for (int i = 0; i < lastHolderIndex; ) {
-      this.lastHolders[i].setNext(this.firstHolders[++i]);
+  public CaptchaHolder putSlot(int index, CaptchaHolder newHolder) {
+    if (newHolder == null) {
+      return null;
+    }
+    if (this.disposed) {
+      newHolder.release();
+      return null;
     }
 
-    this.firstHolder = this.firstHolders[0];
-    this.lastHolder = this.lastHolders[lastHolderIndex];
-    this.lastHolder.setNext(this.firstHolder);
-    this.threadIdCounter.set(0);
+    CaptchaHolder previous = this.slots.getAndSet(index, newHolder);
+    if (this.disposed) {
+      CaptchaHolder current = this.slots.getAndSet(index, null);
+      if (current != null) {
+        current.release();
+      }
+      if (previous != null && previous != current) {
+        previous.release();
+      }
+      return null;
+    }
 
-    this.captchaIterator = ThreadLocal.withInitial(() -> new CaptchaHolder(this.firstHolders[this.threadId.get() % this.firstHolders.length]));
+    int targetReady = index + 1;
+    int currentReady = this.populatedCount.get();
+    while (targetReady > currentReady && !this.populatedCount.compareAndSet(currentReady, targetReady)) {
+      currentReady = this.populatedCount.get();
+    }
+    return previous;
   }
 
   public CaptchaHolder getNextCaptcha() {
-    if (this.captchaIterator == null) {
+    if (this.disposed) {
       return null;
-    } else {
-      CaptchaHolder holder = this.captchaIterator.get();
-      this.captchaIterator.set(holder.getNext());
+    }
+    int ready = Math.min(this.populatedCount.get(), this.slots.length());
+    if (ready <= 0) {
+      return null;
+    }
+    int startIdx = ThreadLocalRandom.current().nextInt(ready);
+    CaptchaHolder holder = this.slots.get(startIdx);
+    if (holder != null) {
       return holder;
     }
+    for (int i = 0; i < ready; i++) {
+      CaptchaHolder candidate = this.slots.get((startIdx + i) % ready);
+      if (candidate != null) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  public int capacity() {
+    return this.slots.length();
+  }
+
+  public boolean isDisposed() {
+    return this.disposed;
   }
 
   public void dispose() {
     this.disposed = true;
-    if (this.firstHolder == null) {
-      for (CaptchaHolder holder : this.firstHolders) {
-        this.dispose(holder);
+    this.populatedCount.set(0);
+    int length = this.slots.length();
+    for (int i = 0; i < length; i++) {
+      CaptchaHolder holder = this.slots.getAndSet(i, null);
+      if (holder != null) {
+        holder.release();
       }
-    } else {
-      this.dispose(this.firstHolder);
     }
-  }
-
-  private void dispose(CaptchaHolder next) {
-    do {
-      CaptchaHolder currentHolder = next;
-      next = next.getNext();
-      currentHolder.release();
-    } while (next != null);
   }
 }

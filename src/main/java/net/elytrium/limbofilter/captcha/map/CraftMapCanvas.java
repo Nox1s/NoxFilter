@@ -25,8 +25,9 @@ import net.elytrium.limboapi.api.protocol.packets.data.MapPalette;
 
 public class CraftMapCanvas {
 
+  private static final ThreadLocal<byte[]> BUFFER_17 = ThreadLocal.withInitial(() -> new byte[MapData.MAP_SIZE]);
+
   private final byte[][] canvas;
-  private final ThreadLocal<byte[]> buffer17 = ThreadLocal.withInitial(() -> new byte[MapData.MAP_SIZE]);
   private final int width;
   private final int height;
 
@@ -34,13 +35,29 @@ public class CraftMapCanvas {
     this.width = width;
     this.height = height;
     this.canvas = new byte[width * height][MapData.MAP_SIZE];
-    Arrays.stream(this.canvas).forEach(e -> Arrays.fill(e, (byte) 0));
   }
 
   public CraftMapCanvas(CraftMapCanvas another) {
     this.width = another.width;
     this.height = another.height;
-    this.canvas = Arrays.stream(another.getCanvas()).map(byte[]::clone).toArray(byte[][]::new);
+    byte[][] src = another.getCanvas();
+    this.canvas = new byte[src.length][MapData.MAP_SIZE];
+    for (int i = 0; i < src.length; i++) {
+      System.arraycopy(src[i], 0, this.canvas[i], 0, MapData.MAP_SIZE);
+    }
+  }
+
+  public void copyFrom(CraftMapCanvas source) {
+    byte[][] src = source.getCanvas();
+    for (int i = 0; i < this.canvas.length; i++) {
+      System.arraycopy(src[i], 0, this.canvas[i], 0, MapData.MAP_SIZE);
+    }
+  }
+
+  public void clear() {
+    for (byte[] tile : this.canvas) {
+      Arrays.fill(tile, (byte) 0);
+    }
   }
 
   public void drawImage(BufferedImage image, int width, int height) {
@@ -51,29 +68,29 @@ public class CraftMapCanvas {
     if (image == null) {
       return;
     }
-
     this.drawImageCraft(MapPalette.imageToBytes(image, ProtocolVersion.MAXIMUM_VERSION), width, height);
   }
 
   public void drawImageCraft(byte[] craftBytes, int width, int height) {
     for (int canvasY = 0; canvasY < this.height; canvasY++) {
       for (int canvasX = 0; canvasX < this.width; canvasX++) {
-        int canvas = this.canvas.length - 1 - canvasY * this.width - canvasX;
+        int tileIdx = this.canvas.length - 1 - canvasY * this.width - canvasX;
+        byte[] targetTile = this.canvas[tileIdx];
         for (int dataY = 0; dataY < MapData.MAP_DIM_SIZE; dataY++) {
           int imageY = canvasY * MapData.MAP_DIM_SIZE + dataY;
           if (imageY >= height) {
             return;
           }
-
+          int srcRowOffset = imageY * width;
+          int dstRowOffset = dataY * MapData.MAP_DIM_SIZE;
           for (int dataX = 0; dataX < MapData.MAP_DIM_SIZE; dataX++) {
             int imageX = canvasX * MapData.MAP_DIM_SIZE + dataX;
             if (imageX >= width) {
               break;
             }
-
-            byte color = craftBytes[imageY * width + imageX];
+            byte color = craftBytes[srcRowOffset + imageX];
             if (color != MapPalette.TRANSPARENT) {
-              this.canvas[canvas][dataY * MapData.MAP_DIM_SIZE + dataX] = color;
+              targetTile[dstRowOffset + dataX] = color;
             }
           }
         }
@@ -84,27 +101,32 @@ public class CraftMapCanvas {
   public void drawImageCraft(int[] craftBytes, int width, int height) {
     for (int canvasY = 0; canvasY < this.height; canvasY++) {
       for (int canvasX = 0; canvasX < this.width; canvasX++) {
-        int canvas = this.canvas.length - 1 - canvasY * this.width - canvasX;
+        int tileIdx = this.canvas.length - 1 - canvasY * this.width - canvasX;
+        byte[] targetTile = this.canvas[tileIdx];
         for (int mapY = 0; mapY < MapData.MAP_DIM_SIZE; mapY++) {
           int imageY = canvasY * MapData.MAP_DIM_SIZE + mapY;
           if (imageY >= height) {
             return;
           }
-
+          int srcRowOffset = imageY * width;
+          int dstRowOffset = mapY * MapData.MAP_DIM_SIZE;
           for (int mapX = 0; mapX < MapData.MAP_DIM_SIZE; mapX++) {
             int imageX = canvasX * MapData.MAP_DIM_SIZE + mapX;
             if (imageX >= width) {
               break;
             }
-
-            byte color = (byte) craftBytes[imageY * width + imageX];
+            byte color = (byte) craftBytes[srcRowOffset + imageX];
             if (color != MapPalette.TRANSPARENT) {
-              this.canvas[canvas][mapY * MapData.MAP_DIM_SIZE + mapX] = color;
+              targetTile[dstRowOffset + mapX] = color;
             }
           }
         }
       }
     }
+  }
+
+  public byte[] convertInto(int index, MapPalette.MapVersion version, byte[] destination) {
+    return MapPalette.convertImage(this.canvas[index], destination, version);
   }
 
   public MapData getMapData(int index, MapPalette.MapVersion version) {
@@ -114,19 +136,16 @@ public class CraftMapCanvas {
 
   public MapData[] getMaps17Data(int index) {
     MapData[] maps = new MapData[MapData.MAP_DIM_SIZE];
-    byte[] fixedCanvas = this.buffer17.get();
-    Arrays.fill(fixedCanvas, (byte) 0);
+    byte[] fixedCanvas = BUFFER_17.get();
     MapPalette.convertImage(this.canvas[index], fixedCanvas, MapPalette.MapVersion.MINIMUM_VERSION);
 
     for (int i = 0; i < MapData.MAP_DIM_SIZE; ++i) {
-      byte[] canvas = new byte[MapData.MAP_DIM_SIZE];
+      byte[] column = new byte[MapData.MAP_DIM_SIZE];
       for (int j = 0; j < MapData.MAP_DIM_SIZE; ++j) {
-        canvas[j] = fixedCanvas[j * MapData.MAP_DIM_SIZE + i];
+        column[j] = fixedCanvas[j * MapData.MAP_DIM_SIZE + i];
       }
-
-      maps[i] = new MapData(i, canvas);
+      maps[i] = new MapData(i, column);
     }
-
     return maps;
   }
 

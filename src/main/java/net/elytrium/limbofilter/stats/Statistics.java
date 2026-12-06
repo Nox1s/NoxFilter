@@ -20,10 +20,10 @@ package net.elytrium.limbofilter.stats;
 import com.velocitypowered.api.scheduler.ScheduledTask;
 import com.velocitypowered.api.scheduler.Scheduler;
 import java.net.InetAddress;
-import java.util.HashMap;
-import java.util.LinkedList;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
@@ -32,36 +32,42 @@ import net.elytrium.limbofilter.Settings;
 
 public class Statistics {
 
+  private static final int MAX_TRACKED_PING_IPS = 65_536;
+
   private final LongAdder blockedConnections = new LongAdder();
   private final LongAdder connections = new LongAdder();
   private final LongAdder pings = new LongAdder();
   private final AtomicLong interpolatedCpsBefore = new AtomicLong();
   private final AtomicLong interpolatedPpsBefore = new AtomicLong();
-  private final List<ScheduledTask> scheduledTaskList = new LinkedList<>();
-  private final Map<InetAddress, Integer> pingMap = new HashMap<>();
+  private final List<ScheduledTask> scheduledTaskList = new ArrayList<>(4);
+  private final Map<InetAddress, Integer> pingMap = new ConcurrentHashMap<>();
 
   public void addBlockedConnection() {
     this.blockedConnections.increment();
   }
 
   public void addConnection() {
-    this.connections.add(Settings.IMP.MAIN.UNIT_OF_TIME_CPS * 2L);
+    long unit = Math.max(1, Settings.IMP.MAIN.UNIT_OF_TIME_CPS);
+    this.connections.add(unit * 2L);
   }
 
   public void addPing() {
-    this.pings.add(Settings.IMP.MAIN.UNIT_OF_TIME_CPS * 2L);
+    long unit = Math.max(1, Settings.IMP.MAIN.UNIT_OF_TIME_PPS);
+    this.pings.add(unit * 2L);
   }
 
   public long getBlockedConnections() {
-    return this.blockedConnections.longValue();
+    return this.blockedConnections.sum();
   }
 
   public long getConnections() {
-    return this.connections.longValue() / Settings.IMP.MAIN.UNIT_OF_TIME_CPS / 2L;
+    long unit = Math.max(1, Settings.IMP.MAIN.UNIT_OF_TIME_CPS);
+    return Math.max(0L, this.connections.sum() / (unit * 2L));
   }
 
   public long getPings() {
-    return this.pings.longValue() / Settings.IMP.MAIN.UNIT_OF_TIME_CPS / 2L;
+    long unit = Math.max(1, Settings.IMP.MAIN.UNIT_OF_TIME_PPS);
+    return Math.max(0L, this.pings.sum() / (unit * 2L));
   }
 
   public long getTotalConnection() {
@@ -73,76 +79,54 @@ public class Statistics {
       this.scheduledTaskList.forEach(ScheduledTask::cancel);
       this.scheduledTaskList.clear();
 
-      this.startUpdatingCps(plugin, scheduler);
-      this.startUpdatingPps(plugin, scheduler);
+      this.startUpdatingCounter(plugin, scheduler, Math.max(1, Settings.IMP.MAIN.UNIT_OF_TIME_CPS), this.connections, this.interpolatedCpsBefore);
+      this.startUpdatingCounter(plugin, scheduler, Math.max(1, Settings.IMP.MAIN.UNIT_OF_TIME_PPS), this.pings, this.interpolatedPpsBefore);
     }
   }
 
-  private void startUpdatingCps(LimboFilter plugin, Scheduler scheduler) {
-    long delayInterpolate = Settings.IMP.MAIN.UNIT_OF_TIME_CPS * 1000L;
+  private void startUpdatingCounter(LimboFilter plugin, Scheduler scheduler, long unitSeconds, LongAdder counter, AtomicLong stepDelta) {
+    long windowMillis = unitSeconds * 1000L;
+    long divisor = unitSeconds * 2L;
+    long tickDelay = Math.max(50L, windowMillis / divisor);
 
     this.scheduledTaskList.add(scheduler
-        .buildTask(plugin, () -> this.interpolatedCpsBefore.set(Statistics.this.connections.longValue() / Settings.IMP.MAIN.UNIT_OF_TIME_CPS / 2L))
-        .delay(delayInterpolate, TimeUnit.MILLISECONDS)
-        .repeat(delayInterpolate, TimeUnit.MILLISECONDS)
+        .buildTask(plugin, () -> stepDelta.set(Math.max(0L, counter.sum() / divisor)))
+        .delay(windowMillis, TimeUnit.MILLISECONDS)
+        .repeat(windowMillis, TimeUnit.MILLISECONDS)
         .schedule());
-
-    long delay = delayInterpolate / Settings.IMP.MAIN.UNIT_OF_TIME_CPS / 2L;
 
     this.scheduledTaskList.add(scheduler
         .buildTask(plugin, () -> {
-          long current = Statistics.this.connections.longValue();
-          long before = Statistics.this.interpolatedCpsBefore.get();
-
-          if (current >= before) {
-            Statistics.this.connections.add(-before);
+          long decay = stepDelta.get();
+          if (decay > 0L && counter.sum() >= decay) {
+            counter.add(-decay);
           }
         })
-        .delay(delay, TimeUnit.MILLISECONDS)
-        .repeat(delay, TimeUnit.MILLISECONDS)
-        .schedule());
-  }
-
-  private void startUpdatingPps(LimboFilter plugin, Scheduler scheduler) {
-    long delayInterpolate = Settings.IMP.MAIN.UNIT_OF_TIME_PPS * 1000L;
-
-    this.scheduledTaskList.add(scheduler
-        .buildTask(plugin, () -> this.interpolatedPpsBefore.set(Statistics.this.pings.longValue() / Settings.IMP.MAIN.UNIT_OF_TIME_PPS / 2L))
-        .delay(delayInterpolate, TimeUnit.MILLISECONDS)
-        .repeat(delayInterpolate, TimeUnit.MILLISECONDS)
-        .schedule());
-
-    long delay = delayInterpolate / Settings.IMP.MAIN.UNIT_OF_TIME_PPS / 2L;
-
-    this.scheduledTaskList.add(scheduler
-        .buildTask(plugin, () -> {
-          long current = Statistics.this.pings.longValue();
-          long before = Statistics.this.interpolatedPpsBefore.get();
-
-          if (current >= before) {
-            Statistics.this.pings.add(-before);
-          }
-        })
-        .delay(delay, TimeUnit.MILLISECONDS)
-        .repeat(delay, TimeUnit.MILLISECONDS)
+        .delay(tickDelay, TimeUnit.MILLISECONDS)
+        .repeat(tickDelay, TimeUnit.MILLISECONDS)
         .schedule());
   }
 
   public void updatePing(InetAddress address, int currentPing) {
-    this.pingMap.merge(address, currentPing, (previousPing, newPing) -> (previousPing * 3 + newPing) / 4);
+    if (address == null) {
+      return;
+    }
+    if (this.pingMap.size() >= MAX_TRACKED_PING_IPS && !this.pingMap.containsKey(address)) {
+      return;
+    }
+    this.pingMap.merge(address, currentPing, (previousPing, newPing) -> (previousPing * 3 + newPing) >>> 2);
   }
 
   public int getPing(InetAddress address) {
-    Integer ping = this.pingMap.get(address);
-
-    if (ping == null) {
+    if (address == null) {
       return -1;
-    } else {
-      return ping;
     }
+    return this.pingMap.getOrDefault(address, -1);
   }
 
   public void removeAddress(InetAddress address) {
-    this.pingMap.remove(address);
+    if (address != null) {
+      this.pingMap.remove(address);
+    }
   }
 }

@@ -28,6 +28,7 @@ import java.net.InetSocketAddress;
 import net.elytrium.limboapi.api.event.LoginLimboRegisterEvent;
 import net.elytrium.limbofilter.LimboFilter;
 import net.elytrium.limbofilter.Settings;
+import net.elytrium.limbofilter.commands.LimboFilterCommand;
 import net.elytrium.limbofilter.stats.Statistics;
 
 public class FilterListener {
@@ -50,7 +51,9 @@ public class FilterListener {
 
   @Subscribe
   public void onProxyDisconnect(DisconnectEvent event) {
-    InetSocketAddress address = event.getPlayer().getRemoteAddress();
+    Player player = event.getPlayer();
+    LimboFilterCommand.removeStatsPlayer(player.getUniqueId());
+    InetSocketAddress address = player.getRemoteAddress();
     if (address != null) {
       Statistics statistics = this.plugin.getStatistics();
       if (statistics != null) {

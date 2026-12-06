@@ -106,6 +106,7 @@ public class CachedPackets {
 
     this.captchaNotReadyYet = limboFactory.createPreparedPacket();
     this.createChatPacket(this.captchaNotReadyYet, strings.CAPTCHA_NOT_READY_YET);
+    this.captchaNotReadyYet.build();
 
     this.framedCaptchaPackets = this.createFramedCaptchaPackets(limboFactory);
   }
@@ -269,7 +270,8 @@ public class CachedPackets {
         this.createPlayerPosAndLook(
             packetFactory,
             fallingCoords.X, fallingCoords.Y, fallingCoords.Z,
-            (float) coords.FALLING_CHECK_YAW, (float) coords.FALLING_CHECK_PITCH
+            (float) coords.FALLING_CHECK_YAW, (float) coords.FALLING_CHECK_PITCH,
+            fallingCoords.TELEPORT_ID
         )
     ).prepare(this.createChunkData(
         limboFactory, packetFactory, fallingCoords.X >> 4, fallingCoords.Z >> 4, Settings.IMP.MAIN.BOTFILTER_DIMENSION
@@ -301,8 +303,8 @@ public class CachedPackets {
     return (MinecraftPacket) packetFactory.createChunkDataPacket(chunk.getFullChunkSnapshot(), dimension);
   }
 
-  private MinecraftPacket createPlayerPosAndLook(PacketFactory factory, double x, double y, double z, float yaw, float pitch) {
-    return (MinecraftPacket) factory.createPositionRotationPacket(x, y, z, yaw, pitch, false, 44, true);
+  private MinecraftPacket createPlayerPosAndLook(PacketFactory factory, double x, double y, double z, float yaw, float pitch, int teleportId) {
+    return (MinecraftPacket) factory.createPositionRotationPacket(x, y, z, yaw, pitch, false, teleportId, true);
   }
 
   private MinecraftPacket createUpdateViewPosition(PacketFactory factory, int x, int z) {
@@ -319,9 +321,9 @@ public class CachedPackets {
   }
 
   private PreparedPacket[] createExpPackets(LimboFactory limboFactory, PacketFactory packetFactory) {
-    int ticks = Settings.IMP.MAIN.FALLING_CHECK_TICKS;
+    int ticks = Math.max(1, Settings.IMP.MAIN.FALLING_CHECK_TICKS);
     PreparedPacket[] packets = new PreparedPacket[ticks];
-    final int ticksM1 = ticks - 1;
+    final int ticksM1 = Math.max(1, ticks - 1);
     for (int i = 0; i < ticks; ++i) {
       packets[i] = limboFactory.createPreparedPacket().prepare(packetFactory.createSetExperiencePacket((float) i / ticksM1, (i * 100) / ticksM1, 0)).build();
     }
